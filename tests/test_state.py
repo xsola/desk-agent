@@ -1,0 +1,93 @@
+import asyncio
+import json
+
+from desk_agent.compaction import Compaction
+from desk_agent.sessions.store import SessionStore
+from desk_agent.tools.files import Workspace
+from desk_agent.tools.process import Processes
+
+
+class Summarizer:
+    async def complete(self, messages, *, max_tokens):
+        return "Summary: established input.csv and created output.txt."
+
+
+def test_compaction_preserves_anchor_and_tool_pairing(tmp_path):
+    store = SessionStore(tmp_path / "state.sqlite")
+    session_id = store.create(tmp_path / "workspace")
+    task = store.start_run(session_id, "Keep this original user request")
+    for i in range(12):
+        store.append(
+            session_id,
+            task,
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": f"call-{i}",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"},
+                    }
+                ],
+            },
+        )
+        store.append(
+            session_id, task, {"role": "tool", "tool_call_id": f"call-{i}", "content": "汉" * 1600}
+        )
+    compact = Compaction(store, Summarizer(), 4600)
+    events = []
+    first = asyncio.run(compact.prepare(session_id, 1000, lambda *event: events.append(event)))
+    second = asyncio.run(compact.prepare(session_id, 1000, lambda *event: events.append(event)))
+    for summary, history in [first, second]:
+        assert "output.txt" in summary
+        assert history[0]["content"] == "Keep this original user request"
+        pairs = {call["id"] for item in history for call in item.get("tool_calls", [])}
+        assert pairs == {item["tool_call_id"] for item in history if item["role"] == "tool"}
+    assert store.get(session_id)["summary_through"] > 1
+    assert events[0][1]["after"] < events[0][1]["before"]
+    assert len(store.history(session_id)) == 25
+    store.close()
+
+
+def test_resume_marks_pending_actions_unknown(tmp_path):
+    store = SessionStore(tmp_path / "state.sqlite")
+    session_id = store.create(tmp_path / "workspace")
+    task = store.start_run(session_id, "click save")
+    store.append(
+        session_id,
+        task,
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "a",
+                    "type": "function",
+                    "function": {"name": "desktop_click", "arguments": "{}"},
+                }
+            ],
+        },
+    )
+    assert store.recover(session_id)
+    assert store.last_run(session_id)["status"] == "interrupted"
+    tool_message = store.history(session_id)[-1][1]
+    assert tool_message["tool_call_id"] == "a"
+    assert json.loads(tool_message["content"])["status"] == "outcome_unknown"
+    assert store.recover(session_id) is None
+    store.close()
+
+
+def test_process_times_out_and_secrets_are_excluded(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-only")
+    workspace = Workspace(tmp_path / "workspace")
+    script = (
+        "import os, time\n"
+        "assert 'DEEPSEEK_API_KEY' not in os.environ\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    asyncio.run(workspace.write("slow.py", script))
+    result = asyncio.run(Processes(workspace).run("slow.py", timeout_seconds=1))
+    assert result["status"] == "timeout"
+    assert "ready" in result["output"]
+    assert result["seconds"] < 12
