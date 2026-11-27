@@ -213,3 +213,26 @@ def test_cancellation_preserves_dispatch_status_for_entire_batch(tmp_path):
         store.close()
 
     asyncio.run(exercise())
+
+
+def test_model_failure_after_action_reports_progress_without_replaying(tmp_path):
+    from desk_agent.models.deepseek import ModelError
+
+    class FailingModel(ScriptedModel):
+        async def turn(self, messages, tools, on_text):
+            if self.requests:
+                raise ModelError("Model failed after 3 attempts")
+            return await super().turn(messages, tools, on_text)
+
+    store = SessionStore(tmp_path / "state.sqlite")
+    session = store.create(tmp_path)
+    model = FailingModel([
+        ModelReply(calls=[call("write_file", {"path": "done.txt", "content": "ok"}, 1)])
+    ])
+    runtime = make_runtime(tmp_path, model, store, session)
+    assert asyncio.run(runtime.run("save")) == "failed"
+    messages = store.run_messages(store.last_run(session)["id"])
+    assert sum(m["role"] == "tool" for m in messages) == 1
+    assert "done.txt" in messages[-1]["content"]
+    assert "failed after 3 attempts" in messages[-1]["content"]
+    store.close()

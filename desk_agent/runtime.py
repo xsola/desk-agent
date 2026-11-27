@@ -134,6 +134,8 @@ class Runtime:
             )
         except ModelError as exc:
             detail = str(exc)
+            if any(msg["role"] == "tool" for msg in self.store.run_messages(run_id)):
+                _, _, answer = self._progress(run_id, plan, detail, emit)
         except httpx.TransportError:
             detail = "Could not reach the DeepSeek API. Check the network and try again."
         except ContextLimit as exc:
