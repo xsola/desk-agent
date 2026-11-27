@@ -146,5 +146,14 @@ class Compaction:
             recent.insert(0, current_request)
         messages = [message for _, message in recent]
         after = overhead + estimate(summary) + estimate(messages)
+        if after > budget:
+            # Preserve the user anchor and complete call/result pairs in the outbound view.
+            recent = _shorten_results(recent, 240)
+            messages = [message for _, message in recent]
+            available = budget - overhead - estimate(messages)
+            while summary and estimate(summary) > available:
+                summary = summary[: len(summary) // 2]
+            after = overhead + estimate(summary) + estimate(messages)
+            mode = "force_trim"
         emit("context.compaction", {"mode": mode, "before": before, "after": after})
         return summary, messages

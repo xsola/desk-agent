@@ -35,7 +35,7 @@ class ObservationWindow:
     def append(self, item: Observation) -> None:
         self.items.append(item)
         if len(self.items) >= self.keep + self.interval:
-            del self.items[:-self.keep]
+            del self.items[: -self.keep]
 
     def clear(self) -> None:
         self.items.clear()
@@ -82,9 +82,7 @@ class Context:
         )
         vision = []
         selected = list(observations or [])
-        while selected and (
-            1800 * (len(selected) + bool(image)) > visual_budget
-        ):
+        while selected and (1800 * (len(selected) + bool(image)) > visual_budget):
             selected.pop(0)
         if image:
             selected.append(

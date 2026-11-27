@@ -155,3 +155,21 @@ def test_short_task_history_survives_upgrade_and_reopen(tmp_path):
         assert [entry["summary"] for entry in hits["matches"]] == ["completed: Saved q4.csv"]
         assert store.get(first)["summary_through"] == 0
     store.close()
+
+
+def test_force_trim_keeps_current_call_pair_and_original_data(tmp_path):
+    store = SessionStore(tmp_path / "state.sqlite")
+    session = store.create(tmp_path)
+    run = store.start_run(session, "inspect")
+    store.append(session, run, {"role": "assistant", "tool_calls": [
+        {"id": "a", "function": {"name": "read_file", "arguments": "{}"}}
+    ]})
+    store.append(session, run, {"role": "tool", "tool_call_id": "a", "content": "x" * 9000})
+    compact = Compaction(store, Summarizer(), 550)
+    events = []
+    _, history = asyncio.run(compact.prepare(session, 180, lambda *e: events.append(e)))
+    assert events[-1][1]["mode"] == "force_trim"
+    assert events[-1][1]["after"] <= 550
+    assert [m["role"] for m in history] == ["user", "assistant", "tool"]
+    assert len(store.history(session)[-1][1]["content"]) == 9000
+    store.close()
