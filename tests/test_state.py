@@ -134,3 +134,24 @@ def test_visual_history_evicts_in_batches():
     assert len(window.items) == 10
     window.append(Observation("10", "10"))
     assert [item.label for item in window.items] == ["8", "9", "10"]
+
+
+def test_short_task_history_survives_upgrade_and_reopen(tmp_path):
+    path = tmp_path / "memory.sqlite"
+    store = SessionStore(path)
+    first = store.create(tmp_path)
+    run = store.start_run(first, "Export the ledger")
+    store.finish(first, run, "completed", answer={"role": "assistant", "content": "Saved q4.csv"})
+    second = store.create(tmp_path)
+    for upgrade in (False, True):
+        if upgrade:
+            with store.db:
+                store.db.execute("DELETE FROM history_chunks")
+                store.db.execute("DELETE FROM history_archives")
+                store.db.execute("PRAGMA user_version = 0")
+        store.close()
+        store = SessionStore(path)
+        hits = asyncio.run(Memory(store, second).search_history("ledger"))
+        assert [entry["summary"] for entry in hits["matches"]] == ["completed: Saved q4.csv"]
+        assert store.get(first)["summary_through"] == 0
+    store.close()

@@ -63,6 +63,14 @@ class SessionStore:
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.executescript(SCHEMA)
+        with self.db:
+            self.db.execute("CREATE INDEX IF NOT EXISTS messages_by_run ON messages(run_id, seq)")
+            if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                for row in self.db.execute(
+                    "SELECT session_id, id, status FROM runs WHERE ended IS NOT NULL"
+                ):
+                    self._archive_outcome(row["session_id"], row["id"], row["status"])
+                self.db.execute("PRAGMA user_version = 1")
 
     def close(self) -> None:
         self.db.close()
@@ -208,6 +216,29 @@ class SessionStore:
                 "UPDATE sessions SET updated = CURRENT_TIMESTAMP WHERE id = ?", (session_id,)
             )
 
+            if answer is not None:
+                self._archive_outcome(session_id, run_id, status)
+
+    def _archive_outcome(self, session_id: str, run_id: str, status: str) -> None:
+        last = self.db.execute(
+            "SELECT seq, payload FROM messages WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if last is None or status not in {"completed", "incomplete", "timeout"}:
+            return
+        answer = json.loads(last["payload"])
+        if answer["role"] != "assistant" or answer.get("tool_calls") or not answer.get("content"):
+            return
+        inputs = [
+            row[0] for row in self.db.execute(
+                "SELECT json_extract(payload, '$.content') FROM messages WHERE run_id = ? "
+                "AND json_extract(payload, '$.role') = 'user' ORDER BY seq",
+                (run_id,),
+            )
+        ]
+        # Negative keys distinguish final outcomes from compaction checkpoints at the same seq.
+        self._archive(session_id, -last["seq"], f"{status}: {answer['content']}", inputs)
+
     def last_run(self, session_id: str) -> sqlite3.Row | None:
         return self.db.execute(
             "SELECT * FROM runs WHERE session_id = ? ORDER BY rowid DESC LIMIT 1",
@@ -274,20 +305,23 @@ class SessionStore:
                 (summary, through, session_id),
             )
             if inputs is not None:
-                archive = self.db.execute(
-                    "INSERT OR IGNORE INTO history_archives(session_id, through_seq, summary, "
-                    "inputs) VALUES (?, ?, ?, ?)",
-                    (session_id, through, summary, json.dumps(inputs, ensure_ascii=False)),
-                )
-                if archive.rowcount:
-                    self.db.executemany(
-                        "INSERT INTO history_chunks VALUES (?, ?)",
-                        (
-                            (archive.lastrowid, text[i : i + 560])
-                            for text in [summary, *inputs]
-                            for i in range(0, len(text), 480)
-                        ),
-                    )
+                self._archive(session_id, through, summary, inputs)
+
+    def _archive(self, session_id: str, through: int, summary: str, inputs: list[str]) -> None:
+        archive = self.db.execute(
+            "INSERT OR IGNORE INTO history_archives(session_id, through_seq, summary, "
+            "inputs) VALUES (?, ?, ?, ?)",
+            (session_id, through, summary, json.dumps(inputs, ensure_ascii=False)),
+        )
+        if archive.rowcount:
+            self.db.executemany(
+                "INSERT INTO history_chunks VALUES (?, ?)",
+                (
+                    (archive.lastrowid, text[i : i + 560])
+                    for text in [summary, *inputs]
+                    for i in range(0, len(text), 480)
+                ),
+            )
 
     def archive_chunks(self, exclude: str) -> list[sqlite3.Row]:
         return self.db.execute(
