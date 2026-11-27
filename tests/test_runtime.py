@@ -105,3 +105,111 @@ def test_budget_prevents_model_from_running_unadvertised_tools(tmp_path):
     assert not (tmp_path / "workspace" / "unexpected.txt").exists()
     assert "task_is_finishing" in store.history(session_id)[-1][1]["content"]
     store.close()
+
+
+def test_empty_truncated_and_missing_finish_are_retried(tmp_path):
+    store = SessionStore(tmp_path / "state.sqlite")
+    session = store.create(tmp_path / "workspace")
+    model = ScriptedModel(
+        [
+            ModelReply(),
+            ModelReply(
+                calls=[call("write_file", {"path": "truncated.txt", "content": "bad"}, 1)],
+                finish_reason="length",
+            ),
+            ModelReply(calls=[call("list_files", {}, 2)]),
+            ModelReply("I think I am done."),
+            ModelReply(
+                calls=[call("finish_task", {"outcome": "completed", "summary": "Verified"}, 3)]
+            ),
+        ]
+    )
+    runtime = make_runtime(tmp_path, model, store, session, steps=6)
+    assert asyncio.run(runtime.run("Inspect the workspace")) == "completed"
+    assert "empty response" in model.requests[1][0]["content"]
+    assert "length" in model.requests[2][0]["content"]
+    assert "omitted" in model.requests[4][0]["content"]
+    assert not (tmp_path / "workspace" / "truncated.txt").exists()
+    store.close()
+
+
+def test_running_task_can_pause_and_revoke_early_finish(tmp_path):
+    async def exercise():
+        store = SessionStore(tmp_path / "state.sqlite")
+        session = store.create(tmp_path / "workspace")
+        model = ScriptedModel(
+            [
+                ModelReply(
+                    calls=[call("finish_task", {"outcome": "completed", "summary": "old"}, 1)]
+                ),
+                ModelReply(calls=[call("write_file", {"path": "new.txt", "content": "new"}, 2)]),
+                ModelReply(
+                    calls=[call("finish_task", {"outcome": "completed", "summary": "new"}, 3)]
+                ),
+            ]
+        )
+        runtime = make_runtime(tmp_path, model, store, session)
+        paused = asyncio.Event()
+        displayed = []
+
+        def handle(kind, details):
+            if kind == "tool.finished" and details["call_id"] == "call-1":
+                assert store.submit_control(session, "pause", "")
+                assert store.submit_control(session, "message", "Write new.txt instead")
+            if kind == "run.control" and details["state"] == "paused":
+                paused.set()
+            if kind == "model.text":
+                displayed.append(details["text"])
+
+        runtime.display = handle
+        run = asyncio.create_task(runtime.run("Finish the original task"))
+        await asyncio.wait_for(paused.wait(), 2)
+        assert len(model.requests) == 1
+        assert not (tmp_path / "workspace" / "new.txt").exists()
+        assert store.submit_control(session, "resume", "")
+        assert await run == "completed"
+        assert not store.submit_control(session, "message", "Too late")
+        assert displayed == ["new"]
+        assert any(item.get("content") == "Write new.txt instead" for item in model.requests[1])
+        assert (tmp_path / "workspace" / "new.txt").read_text() == "new"
+        store.close()
+
+    asyncio.run(exercise())
+
+
+def test_cancellation_preserves_dispatch_status_for_entire_batch(tmp_path):
+    async def exercise():
+        store = SessionStore(tmp_path / "state.sqlite")
+        session = store.create(tmp_path / "workspace")
+        model = ScriptedModel(
+            [
+                ModelReply(
+                    calls=[
+                        call("wait", {}, 1),
+                        call("write_file", {"path": "later.txt", "content": "later"}, 2),
+                    ]
+                )
+            ]
+        )
+        runtime = make_runtime(tmp_path, model, store, session)
+        entered = asyncio.Event()
+
+        async def wait():
+            entered.set()
+            await asyncio.Future()
+
+        runtime.registry.add("wait", "Wait", {"type": "object"}, wait)
+        run = asyncio.create_task(runtime.run("Run two actions"))
+        await asyncio.wait_for(entered.wait(), 2)
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        results = [
+            json.loads(message["content"])["status"]
+            for _, message in store.history(session)
+            if message["role"] == "tool"
+        ]
+        assert results == ["outcome_unknown", "not_executed"]
+        assert store.last_run(session)["status"] == "cancelled"
+        store.close()
+
+    asyncio.run(exercise())

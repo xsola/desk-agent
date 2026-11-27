@@ -5,6 +5,7 @@ import sys
 from contextlib import AsyncExitStack, ExitStack
 from dataclasses import replace
 from pathlib import Path
+from threading import Thread
 
 import httpx
 
@@ -17,6 +18,7 @@ from desk_agent.models.deepseek import DeepSeek
 from desk_agent.runtime import Runtime
 from desk_agent.sessions.store import SessionBusy, SessionStore
 from desk_agent.skills import Skills
+from desk_agent.tools.browser import connect_browser
 from desk_agent.tools.files import Workspace
 from desk_agent.tools.mcp import MCP
 from desk_agent.tools.process import Processes
@@ -54,6 +56,15 @@ class Terminal:
             print(f"  记忆 · 召回 {detail['count']} 条")
         elif kind == "run.budget":
             print("  已接近步数上限")
+        elif kind == "run.control":
+            self.flush_line()
+            print(f"  桌面接管 · {detail['state']}")
+        elif kind == "run.steered":
+            self.flush_line()
+            print(f"  收到 {detail['count']} 条补充指令")
+        elif kind == "process.updated":
+            self.flush_line()
+            print(f"  后台进程 {detail['handle']} · {detail['status']}")
         elif kind == "run.finished":
             self.flush_line()
             description = ": " + detail["detail"] if detail["detail"] else ""
@@ -63,6 +74,32 @@ class Terminal:
         self.flush_line()
         return input("\n你 > ").strip()
 
+    async def wait_for_prompt(self) -> str:
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+
+        def settle(value: str | Exception) -> None:
+            if result.done():
+                return
+            if isinstance(value, Exception):
+                result.set_exception(value)
+            else:
+                result.set_result(value)
+
+        def read() -> None:
+            try:
+                value = self.prompt()
+            except Exception as exc:
+                value = exc
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(settle, value)
+                except RuntimeError:
+                    pass  # Ctrl+C can close the loop while stdin is still blocked.
+
+        Thread(target=read, daemon=True).start()
+        return await result
+
 
 async def execute(
     settings: Settings,
@@ -70,22 +107,39 @@ async def execute(
     session_id: str,
     request: str,
     terminal: Terminal,
+    processes: Processes | None = None,
 ) -> str:
     workspace = Workspace(settings.workspace, settings.data)
     registry = Registry()
     workspace.register(registry)
-    Processes(workspace).register(registry)
+    owns_processes = processes is None
+    processes = processes or Processes(workspace)
+    processes.register(registry)
     skills = Skills(settings.root / "skills")
     async with AsyncExitStack() as stack:
+        if owns_processes:
+            stack.push_async_callback(processes.close)
+        client = await stack.enter_async_context(httpx.AsyncClient(timeout=45.0, trust_env=False))
+        model = DeepSeek(client, settings.key, settings.model)
+        summary = (
+            DeepSeek(client, settings.key, settings.summary_model)
+            if settings.summary_model
+            else model
+        )
         desktop = None
         if settings.desktop_script is not None:
             mcp = MCP(stack)
             await mcp.connect(settings.desktop_script, settings.desktop_python)
-            desktop = Desktop(mcp, workspace)
+            desktop = Desktop(mcp, workspace, refiner=model)
             desktop.register(registry)
-        client = await stack.enter_async_context(httpx.AsyncClient(timeout=45.0, trust_env=False))
-        model = DeepSeek(client, settings.key, settings.model)
-        context = Context(Compaction(store, model, settings.context_tokens), skills.catalog())
+            await skills.discover(mcp)
+        if settings.browser_endpoint:
+            browser = await stack.enter_async_context(connect_browser(settings.browser_endpoint))
+            browser.register(registry)
+        context = Context(
+            Compaction(store, summary, settings.context_tokens, settings.summary_tokens),
+            skills.catalog(),
+        )
         runner = Runtime(
             model,
             store,
@@ -97,6 +151,7 @@ async def execute(
             terminal.emit,
             settings.max_steps,
             desktop,
+            processes,
         )
         return await runner.run(request)
 
@@ -134,6 +189,7 @@ def _choose_session(
 def _args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Local workspace and desktop agent")
     parser.add_argument("--desktop", action="store_true", help="Connect to local Windows desktop")
+    parser.add_argument("--browser", action="store_true", help="Connect to BROWSER_CDP_URL")
     parser.add_argument("--workspace", type=Path, help="Workspace for new sessions")
     parser.add_argument("--prompt", help="Run one instruction and exit")
     commands = parser.add_subparsers(dest="command")
@@ -142,6 +198,10 @@ def _args(argv: list[str] | None) -> argparse.Namespace:
     replay.add_argument("run_id")
     resume = commands.add_parser("resume", help="Choose or resume a conversation")
     resume.add_argument("session_id", nargs="?")
+    control = commands.add_parser("control", help="Send a control to an active session")
+    control.add_argument("session_id")
+    control.add_argument("action", choices=["message", "pause", "resume"])
+    control.add_argument("text", nargs="?")
     return parser.parse_args(argv)
 
 
@@ -150,7 +210,9 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(__file__).resolve().parent.parent
     store = None
     try:
-        settings = Settings.load(root, workspace=args.workspace, desktop=args.desktop)
+        settings = Settings.load(
+            root, workspace=args.workspace, desktop=args.desktop, browser=args.browser
+        )
         store = SessionStore(settings.data / "sessions.sqlite3")
         if args.command == "sessions":
             _columns(store)
@@ -158,6 +220,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "replay":
             for event in RunTrace.replay(settings.data / "traces", args.run_id):
                 print(json.dumps(event, ensure_ascii=False))
+            return 0
+        if args.command == "control":
+            if args.action == "message":
+                if not args.text or not args.text.strip() or len(args.text) > MAX_REQUEST_CHARS:
+                    raise ValueError(f"Enter a message of 1 to {MAX_REQUEST_CHARS} characters.")
+            elif args.text is not None:
+                raise ValueError("Only the message control accepts text.")
+            if not store.submit_control(args.session_id, args.action, args.text or ""):
+                raise ValueError("No active run in that session.")
             return 0
         if not settings.key:
             raise ValueError("请先在 .env 中设置 DEEPSEEK_API_KEY。")
@@ -194,8 +265,16 @@ def _interact(loop, store: SessionStore, session_id: str, settings: Settings, ar
     print(f"会话 {session_id} · {session['title'] or '新会话'}")
     print(f"工作区 {settings.workspace} · /exit 退出，Ctrl+C 取消运行")
     terminal = Terminal()
+    processes = Processes(Workspace(settings.workspace, settings.data))
+    try:
+        return _prompt_loop(loop, store, session_id, settings, args, terminal, processes)
+    finally:
+        loop.run(processes.close())
+
+
+def _prompt_loop(loop, store, session_id, settings, args, terminal, processes) -> int:
     while True:
-        request = args.prompt if args.prompt is not None else terminal.prompt()
+        request = args.prompt if args.prompt is not None else loop.run(terminal.wait_for_prompt())
         if request == "/exit":
             return 0
         if request == "/title":
@@ -205,7 +284,9 @@ def _interact(loop, store: SessionStore, session_id: str, settings: Settings, ar
                 with ExitStack() as locks:
                     if settings.desktop_script is not None:
                         locks.enter_context(store.hold("desktop"))
-                    status = loop.run(execute(settings, store, session_id, request, terminal))
+                    status = loop.run(
+                        execute(settings, store, session_id, request, terminal, processes)
+                    )
             except KeyboardInterrupt:
                 terminal.flush_line()
                 if args.prompt is not None:

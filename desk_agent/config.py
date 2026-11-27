@@ -16,9 +16,14 @@ class Settings:
     max_steps: int = 24
     desktop_script: Path | None = None
     desktop_python: Path | None = None
+    summary_model: str | None = None
+    summary_tokens: int = 900
+    browser_endpoint: str | None = None
 
     @classmethod
-    def load(cls, root: Path, *, workspace: Path | None, desktop: bool) -> "Settings":
+    def load(
+        cls, root: Path, *, workspace: Path | None, desktop: bool, browser: bool = False
+    ) -> "Settings":
         values = {**dotenv_values(root / ".env"), **os.environ}
 
         def integer(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -42,6 +47,9 @@ class Settings:
             else "../desktop-mcp/.venv/bin/python"
         )
         python = desktop_path("DESKTOP_MCP_PYTHON", default_python) if desktop else None
+        endpoint = values.get("BROWSER_CDP_URL") if browser else None
+        if browser and not endpoint:
+            raise ValueError("Set BROWSER_CDP_URL to use --browser.")
         return cls(
             root=root,
             data=root / ".agent-data",
@@ -52,4 +60,7 @@ class Settings:
             max_steps=integer("AGENT_MAX_STEPS", 24, 2, 100),
             desktop_script=script,
             desktop_python=python,
+            summary_model=values.get("AGENT_SUMMARY_MODEL") or None,
+            summary_tokens=integer("AGENT_SUMMARY_TOKENS", 900, 128, 2000),
+            browser_endpoint=endpoint,
         )

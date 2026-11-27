@@ -36,6 +36,16 @@ CREATE TABLE IF NOT EXISTS history_archives (
 CREATE TABLE IF NOT EXISTS history_chunks (
     archive_id INTEGER NOT NULL REFERENCES history_archives(id), content TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS run_controls (
+    id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id),
+    kind TEXT NOT NULL, content TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS controls_by_run ON run_controls(run_id, id);
+CREATE TABLE IF NOT EXISTS dispatched_calls (
+    run_id TEXT NOT NULL REFERENCES runs(id), call_id TEXT NOT NULL,
+    PRIMARY KEY(run_id, call_id)
+);
+CREATE TABLE IF NOT EXISTS tracked_runs (run_id TEXT PRIMARY KEY REFERENCES runs(id));
 """
 
 
@@ -91,13 +101,15 @@ class SessionStore:
                 raise SessionBusy("This session is open in another process.") from None
             yield
 
-    def start_run(self, session_id: str, request: str) -> str:
+    def start_run(self, session_id: str, request: str, *, track_dispatch: bool = False) -> str:
         run_id = uuid4().hex
         with self.db:
             self.db.execute(
                 "INSERT INTO runs(id, session_id, status) VALUES (?, ?, 'running')",
                 (run_id, session_id),
             )
+            if track_dispatch:
+                self.db.execute("INSERT INTO tracked_runs VALUES (?)", (run_id,))
             self._insert(session_id, run_id, {"role": "user", "content": request})
             self.db.execute(
                 "UPDATE sessions SET updated = CURRENT_TIMESTAMP, "
@@ -115,6 +127,42 @@ class SessionStore:
     def append(self, session_id: str, run_id: str, message: Message) -> None:
         with self.db:
             self._insert(session_id, run_id, message)
+
+    def mark_dispatched(self, run_id: str, call_id: str) -> None:
+        with self.db:
+            self.db.execute("INSERT INTO dispatched_calls VALUES (?, ?)", (run_id, call_id))
+
+    def submit_control(self, session_id: str, kind: str, content: str) -> bool:
+        with self.db:
+            result = self.db.execute(
+                "INSERT INTO run_controls(run_id, kind, content) "
+                "SELECT id, ?, ? FROM runs WHERE session_id = ? AND status = 'running' "
+                "ORDER BY rowid DESC LIMIT 1",
+                (kind, content, session_id),
+            )
+        return result.rowcount == 1
+
+    def controls(self, run_id: str, after: int) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT id, kind, content FROM run_controls WHERE run_id = ? AND id > ? ORDER BY id",
+            (run_id, after),
+        ).fetchall()
+
+    def seal_run(self, run_id: str, after: int) -> bool:
+        with self.db:
+            result = self.db.execute(
+                "UPDATE runs SET status = 'finishing' WHERE id = ? AND status = 'running' "
+                "AND NOT EXISTS (SELECT 1 FROM run_controls WHERE run_id = ? AND id > ?)",
+                (run_id, run_id, after),
+            )
+        return result.rowcount == 1
+
+    def run_messages(self, run_id: str) -> list[Message]:
+        rows = self.db.execute(
+            "SELECT payload FROM messages WHERE run_id = ? ORDER BY seq",
+            (run_id,),
+        )
+        return [json.loads(row["payload"]) for row in rows]
 
     def history(self, session_id: str, after: int = 0) -> list[tuple[int, Message]]:
         rows = self.db.execute(
@@ -168,7 +216,7 @@ class SessionStore:
 
     def recover(self, session_id: str) -> str | None:
         run = self.last_run(session_id)
-        if run is None or run["status"] != "running":
+        if run is None or run["status"] not in {"running", "finishing"}:
             return None
         detail = "Previous run was interrupted. Inspect state before repeating actions."
         self.close_pending_calls(session_id, run["id"], detail)
@@ -186,6 +234,15 @@ class SessionStore:
                 pending[call["id"]] = call["function"]["name"]
             if message["role"] == "tool":
                 pending.pop(message["tool_call_id"], None)
+        tracked = self.db.execute(
+            "SELECT 1 FROM tracked_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        dispatched = {
+            row["call_id"]
+            for row in self.db.execute(
+                "SELECT call_id FROM dispatched_calls WHERE run_id = ?", (run_id,)
+            )
+        }
         with self.db:
             for call_id, name in pending.items():
                 self._insert(
@@ -197,7 +254,11 @@ class SessionStore:
                         "content": json.dumps(
                             {
                                 "tool": name,
-                                "status": "outcome_unknown",
+                                "status": (
+                                    "outcome_unknown"
+                                    if not tracked or call_id in dispatched
+                                    else "not_executed"
+                                ),
                                 "message": reason,
                             }
                         ),

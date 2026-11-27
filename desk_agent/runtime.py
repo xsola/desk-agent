@@ -1,12 +1,17 @@
 import asyncio
+import hashlib
 import json
+import re
 import time
+from collections import deque
+from dataclasses import replace
+from math import ceil
 from pathlib import Path
 
 import httpx
 
 from desk_agent.context import MAX_REQUEST_CHARS, Context, ContextLimit
-from desk_agent.contracts import Emit, Message
+from desk_agent.contracts import Emit, Message, Observation
 from desk_agent.desktop.controller import Desktop
 from desk_agent.events import RunTrace
 from desk_agent.memory import Memory
@@ -15,6 +20,7 @@ from desk_agent.planning import PLAN_PARAMETERS, Plan
 from desk_agent.sessions.store import SessionStore
 from desk_agent.sessions.titles import create_title
 from desk_agent.skills import Skills
+from desk_agent.tools.process import Processes
 from desk_agent.tools.registry import Registry, object_schema, string
 
 
@@ -31,6 +37,7 @@ class Runtime:
         emit: Emit,
         max_steps: int,
         desktop: Desktop | None = None,
+        processes: Processes | None = None,
     ):
         self.model = model
         self.store = store
@@ -42,11 +49,16 @@ class Runtime:
         self.display = emit
         self.max_steps = max_steps
         self.desktop = desktop
+        self.processes = processes
+        self.control_cursor = 0
+        self.paused = False
 
     async def run(self, request: str) -> str:
         if not request.strip() or len(request) > MAX_REQUEST_CHARS:
             raise ValueError(f"Enter an instruction of 1 to {MAX_REQUEST_CHARS} characters.")
-        run_id = self.store.start_run(self.session_id, request)
+        run_id = self.store.start_run(self.session_id, request, track_dispatch=True)
+        self.control_cursor = 0
+        self.paused = False
         trace = RunTrace(self.traces, run_id)
 
         def emit(kind: str, detail: dict) -> None:
@@ -97,6 +109,12 @@ class Runtime:
             object_schema({"query": string(400)}, "query"),
             memory.search,
         )
+        self.registry.add(
+            "search_history",
+            "Find prior task summaries and related requests from other sessions.",
+            object_schema({"query": string(400)}, "query"),
+            memory.search_history,
+        )
 
         status = "failed"
         detail = ""
@@ -108,7 +126,10 @@ class Runtime:
             status, detail = "cancelled", "Run cancelled. Verify uncertain actions before retrying."
             raise
         except TimeoutError:
-            status, detail = "timeout", "The run reached its time limit."
+            status = "timeout"
+            _, detail, answer = self._progress(
+                run_id, plan, "The run reached its time limit.", emit
+            )
         except ModelError as exc:
             detail = str(exc)
         except httpx.TransportError:
@@ -141,9 +162,60 @@ class Runtime:
         if recalled:
             emit("memory.recall", {"count": len(recalled)})
         used_tools = False
+        correction = ""
+        retries: set[str] = set()
+        warnings: set[int] = set()
+        attachments: deque[Observation] = deque(maxlen=3)
+        fingerprints: dict[str, tuple[str, int]] = {}
+        loop_notices: list[str] = []
+        seen_ids = {
+            call["id"]
+            for _, message in self.store.history(self.session_id)
+            for call in message.get("tool_calls", [])
+        }
         for step in range(1, self.max_steps + 1):
+            steered = await self._checkpoint(run_id, emit)
+            if steered:
+                self._append_steering(run_id, steered, emit)
+                recalled = memory.recall(steered[-1])
+                correction = ""
+                retries.clear()
             finish_only = used_tools and step == self.max_steps
             schema = [self.registry.tools["finish_task"].schema] if finish_only else all_tools
+            notices = list(loop_notices)
+            loop_notices.clear()
+            if correction:
+                notices.append(correction)
+                correction = ""
+            if self.processes:
+                for process in self.processes.notices():
+                    emit("process.updated", process)
+                    label = f"Background process {process['handle']}"
+                    if process.get("output_available"):
+                        notices.append(f"{label} has new output. Use process_log to inspect it.")
+                    else:
+                        notices.append(
+                            f"{label} is {process['status']} (exit code {process['exit_code']}). "
+                            "Use process_log for its output."
+                        )
+            due = {
+                level
+                for level in (80, 90)
+                if level not in warnings
+                and step == max(1, min(self.max_steps - 1, ceil(self.max_steps * level / 100)))
+            }
+            if used_tools and due:
+                warnings.update(due)
+                emit("run.budget", {"remaining": self.max_steps - step, "stage": max(due)})
+                notices.append(
+                    f"{self.max_steps - step + 1} model rounds remain. Verify and summarize."
+                )
+            if finish_only:
+                emit("run.budget", {"remaining": 0, "stage": "finish_only"})
+                notices.append("Step budget ends now. Call finish_task with the actual progress.")
+            visuals = list(attachments)
+            if self.desktop:
+                visuals = self.desktop.recent_observations() + visuals
             messages = await self.context.assemble(
                 self.session_id,
                 schema,
@@ -152,11 +224,9 @@ class Runtime:
                 self.desktop.caption if self.desktop else "",
                 self.desktop.image if self.desktop else None,
                 emit,
+                observations=visuals,
+                notices=notices,
             )
-            if finish_only:
-                messages[0]["content"] += (
-                    "\nStep budget ends now. Call finish_task with the actual progress."
-                )
             emit("model.started", {"step": step})
             started = time.monotonic()
             reply = await self.model.turn(
@@ -164,6 +234,7 @@ class Runtime:
                 schema,
                 lambda piece: emit("model.text", {"text": piece}),
             )
+            self.context.compaction.observe_usage(self.context.last_estimate, reply.usage)
             emit(
                 "model.finished",
                 {
@@ -174,24 +245,56 @@ class Runtime:
                     "reason": reply.finish_reason,
                 },
             )
-            if reply.finish_reason not in {"stop", "tool_calls"}:
-                return "incomplete", f"The model stopped with {reply.finish_reason}.", None
+            steered = await self._checkpoint(run_id, emit)
+            if steered:
+                self._append_steering(run_id, steered, emit)
+                recalled = memory.recall(steered[-1])
+                retries.clear()
+                continue
+            if reply.finish_reason not in {"stop", "tool_calls"} or not (
+                reply.calls or reply.text.strip()
+            ):
+                reason = reply.finish_reason if reply.finish_reason != "stop" else "empty response"
+                if reason in {"length", "empty response"} and reason not in retries:
+                    retries.add(reason)
+                    correction = f"Previous response ended with {reason}. Retry with a short reply."
+                    continue
+                return self._progress(run_id, plan, f"The model stopped with {reason}.", emit)
             message: Message = {"role": "assistant", "content": reply.text or None}
             if not reply.calls:
-                if not reply.text.strip():
-                    return "incomplete", "The model returned an empty answer.", None
                 if used_tools:
-                    return "incomplete", "The model omitted a structured task outcome.", message
+                    if "finish" not in retries:
+                        retries.add("finish")
+                        self.store.append(self.session_id, run_id, message)
+                        correction = "The last reply omitted the required finish_task call."
+                        continue
+                    return self._progress(
+                        run_id, plan, "The model omitted a structured task outcome.", emit
+                    )
+                late_messages = await self._accept_finish(run_id, emit)
+                if late_messages:
+                    recalled = memory.recall(late_messages[-1])
+                    retries.clear()
+                    continue
                 return "completed", "", message
             used_tools = True
-            message["tool_calls"] = [call.as_message_item() for call in reply.calls]
+            calls = []
+            for call in reply.calls:
+                if call.id in seen_ids:
+                    call = replace(call, id=f"call_{run_id[:10]}_{step}_{len(calls)}")
+                seen_ids.add(call.id)
+                calls.append(call)
+            message["tool_calls"] = [call.as_message_item() for call in calls]
             self.store.append(self.session_id, run_id, message)
             desktop_seen = False
-            for call in reply.calls:
-                emit("tool.started", {"tool": call.name, "call_id": call.id})
+            steered = []
+            for call in calls:
+                steered.extend(await self._checkpoint(run_id, emit))
                 begun = time.monotonic()
                 desktop_action = call.name.startswith("desktop_") or call.name == "open_in_notepad"
-                if plan.outcome or (finish_only and call.name != "finish_task"):
+                if steered:
+                    result = {"status": "not_executed", "reason": "new_user_instruction"}
+                elif plan.outcome or (finish_only and call.name != "finish_task"):
                     result = {"error": "task_is_finishing", "message": "No further action allowed."}
                 elif desktop_action and desktop_seen:
                     result = {
@@ -201,7 +304,22 @@ class Runtime:
                 else:
                     if self.desktop and call.name == "process_run":
                         self.desktop.invalidate()
-                    result = (await self.registry.call(call.name, call.arguments)).data
+                    self.store.mark_dispatched(run_id, call.id)
+                    emit("tool.started", {"tool": call.name, "call_id": call.id})
+                    tool_result = await self.registry.call(call.name, call.arguments)
+                    result = tool_result.data
+                    if tool_result.image_url and not desktop_action:
+                        label = str(result.get("path") or result.get("url") or call.name)[:350]
+                        attachments.append(
+                            Observation(
+                                f"Visual attachment (tool data): {label}", tool_result.image_url
+                            )
+                        )
+                    if self._repeated(fingerprints, call.name, call.arguments, result):
+                        emit("tool.repetition", {"tool": call.name})
+                        loop_notices.append(
+                            f"{call.name} repeated with the same result. Reassess before retrying."
+                        )
                 desktop_seen = desktop_seen or desktop_action
                 model_result = json.dumps(result, ensure_ascii=False)
                 self.store.append(
@@ -222,23 +340,120 @@ class Runtime:
                         "result": self._event_result(call.name, result),
                     },
                 )
+            if steered:
+                self._append_steering(run_id, steered, emit)
+                recalled = memory.recall(steered[-1])
+                plan.outcome = plan.summary = ""
+                retries.clear()
+                continue
             if plan.outcome:
+                late_messages = await self._accept_finish(run_id, emit)
+                if late_messages:
+                    recalled = memory.recall(late_messages[-1])
+                    plan.outcome = plan.summary = ""
+                    retries.clear()
+                    continue
                 emit("model.text", {"text": plan.summary})
                 return plan.outcome, "", {"role": "assistant", "content": plan.summary}
-            if step == self.max_steps - 1:
-                emit("run.budget", {"remaining": 1})
-        completed = [step["task"] for step in plan.steps if step["status"] == "done"]
-        detail = "Step budget reached."
-        if completed:
-            detail += " Recorded progress: " + "; ".join(completed)
-        return "incomplete", detail, None
+        await self._seal_incomplete(run_id, emit)
+        return self._progress(run_id, plan, "Step budget reached.", emit)
+
+    async def _checkpoint(self, run_id: str, emit: Emit) -> list[str]:
+        messages = []
+        while True:
+            for control in self.store.controls(run_id, self.control_cursor):
+                self.control_cursor = control["id"]
+                kind = control["kind"]
+                if kind == "message":
+                    messages.append(control["content"])
+                elif self.paused != (kind == "pause"):
+                    self.paused = kind == "pause"
+                    if self.desktop:
+                        self.desktop.reset_observation()
+                    emit("run.control", {"state": "paused" if self.paused else "resumed"})
+            if not self.paused:
+                return messages
+            await asyncio.sleep(0.15)
+
+    def _append_steering(self, run_id: str, messages: list[str], emit: Emit) -> None:
+        for message in messages:
+            self.store.append(self.session_id, run_id, {"role": "user", "content": message})
+        emit("run.steered", {"count": len(messages)})
+
+    async def _accept_finish(self, run_id: str, emit: Emit) -> list[str]:
+        while True:
+            steered = await self._checkpoint(run_id, emit)
+            if steered:
+                self._append_steering(run_id, steered, emit)
+                return steered
+            if self.store.seal_run(run_id, self.control_cursor):
+                return []
+
+    async def _seal_incomplete(self, run_id: str, emit: Emit) -> None:
+        while True:
+            steered = await self._checkpoint(run_id, emit)
+            if steered:
+                self._append_steering(run_id, steered, emit)
+            if self.store.seal_run(run_id, self.control_cursor):
+                return
+
+    @staticmethod
+    def _repeated(
+        fingerprints: dict[str, tuple[str, int]], name: str, arguments: str, result: dict
+    ) -> bool:
+        if not (
+            name.startswith(("browser_", "process_"))
+            or name in {"read_file", "write_file", "edit_file", "search_files", "glob_files"}
+        ) or name in {"process_poll", "process_log", "process_list"}:
+            return False
+        arguments = re.sub(r"p\d+(e\d+)", r"\1", arguments)
+        normalized = {
+            key: value
+            for key, value in result.items()
+            if key not in {"seconds", "handle", "elements"}
+        }
+        digest = hashlib.sha256(
+            json.dumps([arguments, normalized], sort_keys=True, ensure_ascii=False).encode()
+        ).hexdigest()
+        last, count = fingerprints.get(name, ("", 0))
+        count = count + 1 if last == digest else 1
+        fingerprints[name] = digest, count
+        return count == 3
+
+    def _progress(self, run_id: str, plan: Plan, reason: str, emit: Emit):
+        lines = [reason]
+        for step in plan.steps:
+            evidence = step.get("evidence", "")
+            entry = f"- {step['status']}: {step['task']}"
+            lines.append(f"{entry} ({evidence})" if evidence else entry)
+        calls = {}
+        observed: deque[str] = deque(maxlen=5)
+        for message in self.store.run_messages(run_id):
+            for call in message.get("tool_calls", []):
+                calls[call["id"]] = call["function"]["name"]
+            if message["role"] != "tool":
+                continue
+            result = json.loads(message["content"])
+            name = calls.get(message["tool_call_id"], "tool")
+            if name in {"update_plan", "finish_task"} or result.get("status") == "not_executed":
+                continue
+            error = result.get("error")
+            if error or "path" in result or "status" in result:
+                outcome = error or result.get("status", "returned")
+                path = str(result.get("path", ""))[:220]
+                observed.append(f"- {name}: {outcome}" + (f" ({path})" if path else ""))
+        if observed:
+            lines.extend(["Recent tool outcomes:", *observed])
+        summary = "\n".join(lines)
+        emit("model.text", {"text": summary})
+        return "incomplete", reason, {"role": "assistant", "content": summary}
 
     @staticmethod
     def _event_result(name: str, data: dict) -> dict:
         preview = {
             key: value
             for key, value in data.items()
-            if key not in {"content", "instructions", "output", "matches"}
+            if key not in {"content", "instructions", "output", "matches", "text", "elements"}
         }
         if name == "read_file":
             preview["characters"] = len(data.get("content", ""))
