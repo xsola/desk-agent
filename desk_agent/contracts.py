@@ -32,3 +32,9 @@ class ModelReply:
 class ToolResult:
     data: dict
     image_url: str | None = None
+
+
+@dataclass(frozen=True)
+class Observation:
+    label: str
+    image: str

@@ -1,3 +1,4 @@
+import json
 import re
 
 from desk_agent.sessions.store import SessionStore
@@ -41,3 +42,22 @@ class Memory:
 
     async def search(self, query: str) -> dict:
         return {"matches": self.recall(query)}
+
+    async def search_history(self, query: str) -> dict:
+        terms = _terms(query)
+        scores: dict[int, int] = {}
+        for chunk in self.store.archive_chunks(self.session_id):
+            score = len(terms & _terms(chunk["content"]))
+            if score:
+                scores[chunk["id"]] = max(scores.get(chunk["id"], 0), score)
+        matches = []
+        for archive_id in sorted(scores, key=lambda item: (scores[item], item), reverse=True)[:3]:
+            row = self.store.archive(archive_id)
+            matches.append(
+                {
+                    "source_session": row["session_id"],
+                    "summary": row["summary"][:1000],
+                    "user_inputs": [entry[:240] for entry in json.loads(row["inputs"])[-2:]],
+                }
+            )
+        return {"matches": matches}

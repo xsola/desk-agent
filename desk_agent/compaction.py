@@ -33,10 +33,22 @@ def _shorten_results(records: list[Record], cap: int) -> list[Record]:
 
 
 class Compaction:
-    def __init__(self, store: SessionStore, model, budget: int):
+    def __init__(self, store: SessionStore, model, budget: int, summary_tokens: int = 900):
         self.store = store
         self.model = model
         self.budget = budget
+        self.summary_tokens = summary_tokens
+        self.ratio = 1.0
+
+    @property
+    def estimated_budget(self) -> int:
+        return int(self.budget / self.ratio)
+
+    def observe_usage(self, estimated: int, usage: dict) -> None:
+        actual = usage.get("prompt_tokens")
+        if isinstance(actual, int) and actual > 0 and estimated > 0:
+            ratio = min(2.0, max(0.65, actual / estimated))
+            self.ratio = 0.75 * self.ratio + 0.25 * ratio
 
     async def prepare(
         self,
@@ -49,13 +61,20 @@ class Compaction:
         summary = session["summary"]
         records = self.store.history(session_id, through)
         current_request = self.store.latest_request(session_id)
+        budget = self.estimated_budget
         history = _shorten_results(records, 3200)
         anchor_cost = (
             estimate(current_request[1]) if current_request and current_request[0] <= through else 0
         )
         before = overhead + estimate(summary) + estimate([msg for _, msg in records])
         size = overhead + anchor_cost + estimate(summary) + estimate([msg for _, msg in history])
-        if size <= self.budget:
+        if size > budget and current_request:
+            prior = [record for record in history if record[0] < current_request[0]]
+            current = [record for record in history if record[0] >= current_request[0]]
+            history = _shorten_results(prior, 450) + current
+            size = overhead + anchor_cost + estimate(summary)
+            size += estimate([msg for _, msg in history])
+        if size <= budget:
             if history != records:
                 emit(
                     "context.compaction",
@@ -69,16 +88,17 @@ class Compaction:
         groups = _groups(history)
         retained_tokens = 0
         keep = len(groups)
-        room = max(0, self.budget - overhead - SUMMARY_CHARS)
+        room = max(0, budget - overhead - min(1400, SUMMARY_CHARS))
         if current_request:
             room = max(0, room - estimate(current_request[1]))
         for group in reversed(groups):
             size = estimate([msg for _, msg in group])
-            if retained_tokens + size > room:
+            if retained_tokens + size > room and keep != len(groups):
                 break
             retained_tokens += size
             keep -= 1
-        old = [record for group in groups[:keep] for record in group]
+        cutoff = groups[keep - 1][-1][0] if keep else through
+        old = [record for record in records if record[0] <= cutoff]
         recent = [record for group in groups[keep:] for record in group]
         mode = "trim"
         if old:
@@ -107,7 +127,7 @@ class Compaction:
                             "content": (f"Previous summary:\n{summary}\n\nHistory:\n{source}"),
                         },
                     ],
-                    max_tokens=900,
+                    max_tokens=self.summary_tokens,
                 )
                 if not new_summary.strip():
                     raise ValueError("Empty summary")
@@ -116,7 +136,12 @@ class Compaction:
                 mode = "fallback"
                 summary = (summary[:900] + "\n" + source[-1800:]).strip()
             through = old[-1][0]
-            self.store.save_summary(session_id, through, summary)
+            if mode == "summary":
+                inputs = [msg["content"] for _, msg in old if msg["role"] == "user"]
+                if current_request and current_request[0] <= through:
+                    inputs.append(current_request[1]["content"])
+                inputs = list(dict.fromkeys(inputs))[-6:]
+                self.store.save_summary(session_id, through, summary, inputs)
         if current_request and current_request[0] <= through:
             recent.insert(0, current_request)
         messages = [message for _, message in recent]

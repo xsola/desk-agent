@@ -2,6 +2,7 @@ import asyncio
 import json
 
 from desk_agent.compaction import Compaction
+from desk_agent.memory import Memory
 from desk_agent.sessions.store import SessionStore
 from desk_agent.tools.files import Workspace
 from desk_agent.tools.process import Processes
@@ -47,6 +48,36 @@ def test_compaction_preserves_anchor_and_tool_pairing(tmp_path):
     assert store.get(session_id)["summary_through"] > 1
     assert events[0][1]["after"] < events[0][1]["before"]
     assert len(store.history(session_id)) == 25
+    another = store.create(tmp_path / "workspace")
+    hits = asyncio.run(Memory(store, another).search_history("output.txt"))
+    assert hits["matches"][0]["source_session"] == session_id
+    assert "Keep this original user request" in hits["matches"][0]["user_inputs"]
+    compact.observe_usage(1000, {"prompt_tokens": 1500})
+    assert compact.estimated_budget < 4600
+    store.close()
+
+
+def test_summary_failure_preserves_durable_cursor_and_archive(tmp_path):
+    class Offline:
+        async def complete(self, messages, *, max_tokens):
+            raise RuntimeError("offline")
+
+    store = SessionStore(tmp_path / "state.sqlite")
+    session = store.create(tmp_path)
+    run = store.start_run(session, "Keep this request")
+    for _ in range(10):
+        store.append(session, run, {"role": "assistant", "content": "recent evidence " * 400})
+    events = []
+    summary, messages = asyncio.run(
+        Compaction(store, Offline(), 8000).prepare(
+            session, 1000, lambda *event: events.append(event)
+        )
+    )
+    assert summary
+    assert messages[0]["content"] == "Keep this request"
+    assert store.get(session)["summary_through"] == 0
+    assert not store.archive_chunks("another-session")
+    assert events[-1][1]["mode"] == "fallback"
     store.close()
 
 

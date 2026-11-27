@@ -28,6 +28,14 @@ CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
     content TEXT NOT NULL UNIQUE
 );
+CREATE TABLE IF NOT EXISTS history_archives (
+    id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
+    through_seq INTEGER NOT NULL, summary TEXT NOT NULL, inputs TEXT NOT NULL,
+    UNIQUE(session_id, through_seq)
+);
+CREATE TABLE IF NOT EXISTS history_chunks (
+    archive_id INTEGER NOT NULL REFERENCES history_archives(id), content TEXT NOT NULL
+);
 """
 
 
@@ -196,12 +204,42 @@ class SessionStore:
                     },
                 )
 
-    def save_summary(self, session_id: str, through: int, summary: str) -> None:
+    def save_summary(
+        self, session_id: str, through: int, summary: str, inputs: list[str] | None = None
+    ) -> None:
         with self.db:
             self.db.execute(
                 "UPDATE sessions SET summary = ?, summary_through = ? WHERE id = ?",
                 (summary, through, session_id),
             )
+            if inputs is not None:
+                archive = self.db.execute(
+                    "INSERT OR IGNORE INTO history_archives(session_id, through_seq, summary, "
+                    "inputs) VALUES (?, ?, ?, ?)",
+                    (session_id, through, summary, json.dumps(inputs, ensure_ascii=False)),
+                )
+                if archive.rowcount:
+                    self.db.executemany(
+                        "INSERT INTO history_chunks VALUES (?, ?)",
+                        (
+                            (archive.lastrowid, text[i : i + 560])
+                            for text in [summary, *inputs]
+                            for i in range(0, len(text), 480)
+                        ),
+                    )
+
+    def archive_chunks(self, exclude: str) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT a.id, c.content FROM history_chunks c "
+            "JOIN history_archives a ON a.id = c.archive_id WHERE a.session_id != ? "
+            "ORDER BY c.rowid DESC LIMIT 3000",
+            (exclude,),
+        ).fetchall()
+
+    def archive(self, archive_id: int) -> sqlite3.Row:
+        return self.db.execute(
+            "SELECT * FROM history_archives WHERE id = ?", (archive_id,)
+        ).fetchone()
 
     def save_title(self, session_id: str, title: str) -> None:
         with self.db:
