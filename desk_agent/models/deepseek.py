@@ -79,6 +79,11 @@ class DeepSeek:
         }
         if tools:
             body["tools"] = tools
+            names = {tool.get("function", {}).get("name") for tool in tools}
+            if names == {"finish_task"}:
+                body["tool_choice"] = {"type": "function", "function": {"name": "finish_task"}}
+            elif names == {"update_plan", "finish_task"}:
+                body["tool_choice"] = "required"
         content: list[str] = []
         pending: dict[int, dict] = {}
         usage: dict = {}

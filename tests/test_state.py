@@ -124,6 +124,14 @@ def test_process_times_out_and_secrets_are_excluded(tmp_path, monkeypatch):
     assert result["seconds"] < 12
 
 
+def test_project_script_can_import_sibling_module(tmp_path):
+    workspace = Workspace(tmp_path / "workspace")
+    asyncio.run(workspace.write("game/logic.py", "score = 42"))
+    asyncio.run(workspace.write("game/check.py", "from logic import score\nprint(score)"))
+    result = asyncio.run(Processes(workspace).run("game/check.py"))
+    assert result["exit_code"] == 0 and result["output"].strip() == "42"
+
+
 def test_visual_history_evicts_in_batches():
     from desk_agent.context import ObservationWindow
     from desk_agent.contracts import Observation
@@ -134,6 +142,10 @@ def test_visual_history_evicts_in_batches():
     assert len(window.items) == 10
     window.append(Observation("10", "10"))
     assert [item.label for item in window.items] == ["8", "9", "10"]
+    window.append(Observation("9", "new screenshot"), replace_label=True)
+    assert [(i.label, i.image) for i in window.items] == [
+        ("8", "8"), ("10", "10"), ("9", "new screenshot"),
+    ]
 
 
 def test_short_task_history_survives_upgrade_and_reopen(tmp_path):

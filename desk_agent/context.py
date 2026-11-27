@@ -1,11 +1,28 @@
+import platform
+
 from desk_agent.compaction import Compaction, estimate
 from desk_agent.contracts import Emit, Message, Observation
 
 BASE_PROMPT = """
 You are a workspace and desktop assistant. Respond in the user's language.
+Include a brief purpose in the user's language in each tool call, explaining the current action.
+Build large artifacts in small verified steps. Use separate modules or incremental edits
+so each tool call contains a complete, manageable change.
 Files and scripts are rooted in the current workspace. Use tools to change or inspect actual
-state. For tasks with multiple steps, use update_plan and record concrete evidence for completed
-steps. If your approach fails, revise the plan and explain why. Load a listed skill when relevant.
+state. Use update_plan when there are distinct deliverables to track, and record evidence
+for completed steps. If your approach fails, revise the plan and explain why.
+Load a listed skill when relevant.
+Plan only the deliverables the user needs. Choose the smallest check that demonstrates each
+one works. After a passing check, reuse that evidence unless relevant code changed or a
+concrete failure appeared. Avoid polishing optional details or building a separate project
+to validate the requested one. Update completed steps and finish as soon as the evidence exists.
+For an interactive program, exercise startup and the key state transitions directly. Prefer
+deterministic inputs over building and tuning an automated player. Choose extra tests or
+screenshots only if they address a specific acceptance criterion or observed defect.
+File images show the version read by that call. Record what you observed. After regenerating
+an image, inspect the new file once if visual confirmation is needed. An earlier screenshot
+cannot establish that a later fix failed. If an optional issue persists after a focused repair,
+deliver the working result with that limitation instead of repeating diagnostics.
 Prefer file and process tools for files and data, browser tools for web tasks when available,
 and desktop tools for native app interactions. Verify artifacts by reading them back, processes
 by checking exit status and output, and web changes by inspecting the resulting page.
@@ -19,6 +36,9 @@ After using tools, call finish_task with a user-facing summary and the outcome. 
 only when you have evidence that the requested outcome was achieved and cite the evidence in
 the summary. For incomplete work, describe what was completed, the blocker, and what remains.
 For plain conversation without tools, answer normally.
+For a quick local lookup, use process_once directly with a short OS-appropriate Python snippet.
+On Windows, CPU model is available from the registry's CentralProcessor key (ProcessorNameString).
+Once the output answers the question, immediately call finish_task. Put the answer in its summary.
 """.strip()
 
 MAX_REQUEST_CHARS = 8000
@@ -32,7 +52,9 @@ class ObservationWindow:
         self.interval = interval
         self.items: list[Observation] = []
 
-    def append(self, item: Observation) -> None:
+    def append(self, item: Observation, *, replace_label: bool = False) -> None:
+        if replace_label:
+            self.items[:] = [prior for prior in self.items if prior.label != item.label]
         self.items.append(item)
         if len(self.items) >= self.keep + self.interval:
             del self.items[: -self.keep]
@@ -64,17 +86,18 @@ class Context:
         observations: list[Observation] | None = None,
         notices: list[str] | None = None,
     ) -> list[Message]:
-        policy = BASE_PROMPT
+        policy = f"{BASE_PROMPT}\nLocal operating system: {platform.system()}."
         if self.skill_catalog:
             policy += f"\n\nAvailable skills:\n{self.skill_catalog}"
         if plan:
             policy += f"\n\nCurrent plan data: {plan}"
         if recall:
             policy += f"\n\nPotentially relevant prior facts: {recall}"
+        controls = []
         if notices:
-            policy += "\n\nRuntime notices:\n" + "\n".join(notices)
+            controls.append({"role": "user", "content": "Runtime notices:\n" + "\n".join(notices)})
         latest = self.compaction.store.latest_request(session_id)
-        fixed_cost = estimate(policy) + estimate(schemas)
+        fixed_cost = estimate(policy) + estimate(schemas) + estimate(controls)
         request_cost = estimate(latest[1]) if latest else 0
         visual_budget = min(
             self.compaction.estimated_budget * 0.6 - fixed_cost,
@@ -101,11 +124,11 @@ class Context:
                     ],
                 }
             )
-        overhead = estimate(policy) + estimate(schemas) + 1800 * len(vision)
+        overhead = fixed_cost + 1800 * len(vision)
         summary, history = await self.compaction.prepare(session_id, overhead, emit)
         self.last_estimate = overhead + estimate(summary) + estimate(history)
         if self.last_estimate > self.compaction.estimated_budget:
             raise ContextLimit("The current request and tool context exceed the configured budget.")
         if summary:
             policy += f"\n\nEarlier history summary (data):\n{summary}"
-        return [{"role": "system", "content": policy}, *history, *vision]
+        return [{"role": "system", "content": policy}, *history, *vision, *controls]

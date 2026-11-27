@@ -2,31 +2,29 @@
 
 Desk Agent 是一个小型 Python Agent Runtime。它用 DeepSeek 在同一个执行循环里读写工作区、运行 Python 脚本，并通过 MCP 操作 Windows 桌面。终端显示工具调用、结果摘要和任务状态。退出后可以恢复以前的多轮会话。
 
-这个项目参考了混合工具 Agent 的设计思路，独立实现了会话、上下文、执行循环和设备适配。
-
 ## 快速开始
 
-需要 Python 3.11+ 和 DeepSeek API Key。下面以 Windows PowerShell 为例：
+需要 Python 3.11+ 和 DeepSeek API Key。在已激活的 Python 虚拟环境中，从项目根目录安装依赖。
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-Copy-Item .env.example .env
+```sh
+python -m pip install -e ".[dev]"
 ```
 
-在本地 `.env` 中填入 `DEEPSEEK_API_KEY`，默认模型为 `deepseek-flash`。环境变量优先于文件配置。已激活虚拟环境时可以直接用 `python`：
+首次配置时，将 `.env.example` 复制为 `.env`，然后填入 `DEEPSEEK_API_KEY`。默认模型为 `deepseek-flash`，环境变量优先于文件配置。
 
-```powershell
+```sh
 python run_agent.py
 python run_agent.py sessions
 python run_agent.py resume
-python run_agent.py resume <session_id>
+python run_agent.py resume "SESSION_ID"
 python run_agent.py --prompt "列一下工作区里有哪些文件"
 ```
 
 直接启动会创建新会话。首条指令先成为临时标题，模型在后台尝试生成短标题。交互时可以用 `/title` 查看标题、用 `/exit` 退出。运行中按 Ctrl+C 可以取消当前任务，回到输入提示符。在输入提示符按 Ctrl+C 或发送 EOF 会退出。
 
-`resume` 显示已有会话并接受会话 ID，回车选最近一条。恢复会读取原来的工作区、对话和滚动摘要。上一次运行如果中断，已派发的待响应调用会标记为结果未知，尚未派发的调用会标记为未执行。接下来的桌面操作会重新取图。新会话默认共用项目下的 `workspace/`，可以用 `--workspace <path>` 指定独立目录。
+默认显示每步操作的目的、工具名和截短的参数预览，再显示最终答复。在输入提示符键入 `/verbose` 可以切换简略或详细模式，也可以用 `python run_agent.py --verbose` 启动。详细模式会显示工具结果摘要。状态栏显示会话轮次、本轮模型步数、最近请求的上下文 token 数和配置预算，以及本轮主循环累计的输入、输出和缓存命中 token 数。请求前的估算值带 ≈，接口没有提供的用量显示为 —。后台标题、摘要等辅助模型请求不计入这些统计。
+
+`resume` 显示已有会话并接受会话 ID，回车选最近一条。也可以把示例中的 `SESSION_ID` 换成实际的会话 ID。恢复会读取原来的工作区、对话和滚动摘要。上一次运行如果中断，已派发的待响应调用会标记为结果未知，尚未派发的调用会标记为未执行。接下来的桌面操作会重新取图。新会话默认共用项目下的 `workspace/`，可以用 `--workspace <path>` 指定独立目录。
 
 ## 运行中补充指令与接管
 
@@ -46,14 +44,15 @@ python run_agent.py control SESSION_ID resume
 
 浏览器交互会返回新的页面文本和元素引用。复杂页面可用 `browser_snapshot` 的元素偏移和 `browser_read` 的文本偏移分页查看。浏览器截图和工作区图片作为视觉附件进入模型上下文。
 
+工作区图片交给模型查看一次。文件更新后可用 `read_image` 读取新版本。详细模式会显示常规工具结果裁剪（`trim`），生成历史摘要等事件在简略模式下也会显示。
+
 ## 用 Notepad 跑一次混合任务
 
 1. 在 Windows 的交互式桌面安装并配置单独的 `desktop-mcp` 项目。默认从同级目录 `../desktop-mcp/run_mcp.py` 启动，优先使用其虚拟环境。目录不同时在 `.env` 中设置 `DESKTOP_MCP_SCRIPT` 和 `DESKTOP_MCP_PYTHON`。设备服务需提供 `list_displays`、`screenshot`、`click`、`scroll`、`press_key`、`type_text` 工具。
 2. 把示例 CSV 放入工作区，再启用桌面工具：
 
-   ```powershell
-   New-Item -ItemType Directory -Force workspace | Out-Null
-   Copy-Item evals/sales.csv workspace/sales.csv
+   ```sh
+   python -c "from pathlib import Path; from shutil import copyfile; workspace = Path('workspace'); workspace.mkdir(exist_ok=True); copyfile('evals/sales.csv', workspace / 'sales.csv')"
    python run_agent.py --desktop
    ```
 3. 输入下面的指令：
@@ -97,7 +96,7 @@ flowchart TD
 
 | 从哪读 | 实现 |
 |---|---|
-| [运行循环](desk_agent/runtime.py) 与 [规划](desk_agent/planning.py) | 工具串行执行，运行中可插话或接管。预算预警后进入收尾，漏调完成工具、空响应和截断可有限重试。 |
+| [运行循环](desk_agent/runtime.py) 与 [规划](desk_agent/planning.py) | 工具串行执行，运行中可插话或接管。已有计划连续 12 个模型步骤未更新时，下一步核对进度或提交结果。最后一步专用于收尾。 |
 | [上下文](desk_agent/context.py) 与 [压缩](desk_agent/compaction.py) | 优先缩减旧工具结果，之后按组增量摘要，保护当前指令和最近工具交互。原始消息留在 SQLite，预算用模型使用量校准。 |
 | [会话](desk_agent/sessions/store.py) 与 [标题](desk_agent/sessions/titles.py) | 保存持久会话、运行及工具消息。恢复未完成运行时保留未知结果，一次只允许一个进程操作同一会话。 |
 | [记忆](desk_agent/memory.py) 与 [Skill](desk_agent/skills.py) | 显式记忆可自动召回，历史压缩摘要和已结束任务的答复可用 `search_history` 查询。两者按英文词和中文二元组匹配。Skill 从本地 Markdown 加载，设备端提供 `list_skills` 和 `read_skill` 时也可按需读取。 |
@@ -105,11 +104,11 @@ flowchart TD
 | [桌面控制](desk_agent/desktop/controller.py) | 桌面动作依赖最新截图，执行后补拍。桌面截图积累到 11 张时保留最近 3 张，普通视觉附件积累到 10 张时保留最近 8 张；上下文不足时优先移除历史图片。近期截图供比较，可对最新截图的局部区域做坐标精修。连续相同动作且画面不变时拦截重复动作。 |
 | [DeepSeek 适配](desk_agent/models/deepseek.py) 与 [事件](desk_agent/events.py) | 组装流式函数参数，解析用量。保存工具耗时、运行终态、压缩前后估算量等运行信息，截图只在当前运行的内存中维护。 |
 
-单次主模型回复的输出上限由 `AGENT_OUTPUT_TOKENS` 控制（默认 32000）。可在 `.env` 中设置 `AGENT_CONTEXT_TOKENS`（默认 150000）、`AGENT_MAX_STEPS`（默认 100）、`AGENT_SUMMARY_MODEL`（默认沿用主模型）和 `AGENT_SUMMARY_TOKENS`（默认 900）。整次运行默认最多 7200 秒（`AGENT_RUN_TIMEOUT`）。主循环的模型请求遇到临时故障最多尝试 3 次（`AGENT_MODEL_ATTEMPTS`，含首次），每次上限 600 秒（`AGENT_MODEL_TIMEOUT`），流连续 30 秒没有数据事件则中断本次尝试（`AGENT_STREAM_IDLE_TIMEOUT`）。每轮记录的实际 token 用量来自模型响应，汇总不计辅助标题、摘要和坐标精修调用。
+单次主模型回复的输出上限由 `AGENT_OUTPUT_TOKENS` 控制（默认 32000）。可在 `.env` 中设置 `AGENT_CONTEXT_TOKENS`（默认 150000）、`AGENT_MAX_STEPS`（默认 300）、`AGENT_SUMMARY_MODEL`（默认沿用主模型）和 `AGENT_SUMMARY_TOKENS`（默认 900）。整次运行默认最多 7200 秒（`AGENT_RUN_TIMEOUT`）。主循环的模型请求遇到临时故障最多尝试 3 次（`AGENT_MODEL_ATTEMPTS`，含首次），每次上限 600 秒（`AGENT_MODEL_TIMEOUT`），流连续 30 秒没有数据事件则中断本次尝试（`AGENT_STREAM_IDLE_TIMEOUT`）。每轮记录的实际 token 用量来自模型响应，汇总不计辅助标题、摘要和坐标精修调用。
 
 ## 验证与评测
 
-```powershell
+```sh
 python -m pytest -q
 python -m ruff check .
 python evals/report.py

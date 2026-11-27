@@ -91,7 +91,10 @@ class Processes:
     async def _launch(self, path: Path, args: list[str] | None, *, stdin, stdout):
         return await asyncio.create_subprocess_exec(
             sys.executable,
-            "-I",
+            # Ignore Python environment overrides and user packages, but keep the
+            # script's directory on sys.path so projects can import sibling modules.
+            "-E",
+            "-s",
             "-X",
             "utf8",
             str(path),
@@ -261,6 +264,12 @@ class Processes:
 
     def register(self, registry: Registry) -> None:
         registry.add(
+            "process_once",
+            "Run a short Python snippet once. The runtime removes its temporary script.",
+            object_schema({"code": string(8000)}, "code"),
+            self.run_once,
+        )
+        registry.add(
             "process_run",
             "Run a workspace Python script. Set background to get a process handle.",
             object_schema(
@@ -294,3 +303,14 @@ class Processes:
             object_schema({**handle, "text": string(4000)}, "handle", "text"),
             self.write_input,
         )
+
+    async def run_once(self, code: str) -> dict:
+        with tempfile.NamedTemporaryFile(
+            dir=self.workspace.root, suffix=".py", delete=False
+        ) as script:
+            path = Path(script.name)
+        try:
+            path.write_text(code, encoding="utf-8")
+            return await self.run(path.name)
+        finally:
+            path.unlink(missing_ok=True)

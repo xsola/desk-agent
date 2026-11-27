@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import os
 import sys
 from contextlib import AsyncExitStack, ExitStack
 from dataclasses import replace
@@ -25,31 +26,115 @@ from desk_agent.tools.process import Processes
 from desk_agent.tools.registry import Registry
 
 
+def tool_preview(name: str, arguments: str, limit: int) -> str:
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return name
+    if not isinstance(args, dict):
+        return name
+
+    def clipped(value: str, width: int) -> str:
+        line = " ".join(value.split())
+        line = "".join(char for char in line if char.isprintable())
+        return line if len(line) <= width else line[:width - 1] + "…"
+
+    purpose = args.get("purpose")
+    parts = [clipped(purpose, 50), name] if isinstance(purpose, str) and purpose else [name]
+    for key in ("path", "script", "pattern", "code", "handle", "ref", "key", "action", "target"):
+        value = args.get(key)
+        if isinstance(value, str) and value:
+            parts.append(clipped(value, limit))
+    if name == "list_files" and "path" not in args:
+        parts.append(".")
+    return clipped(" · ".join(parts), limit)
+
+
 class Terminal:
-    def __init__(self):
-        self.streaming = False
+    def __init__(self, verbose=False, turns=0, budget=0):
+        self.verbose = verbose
+        self.turns = turns
+        self.budget = budget
+        self.tty = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+        self.color = self.tty and "NO_COLOR" not in os.environ
+        self.live = False
+        self.step = 0
+        self.context = "—"
+        self.usage = {}
+
+    def styled(self, text: str, code: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if self.color else text
 
     def flush_line(self) -> None:
-        if self.streaming:
-            print()
-            self.streaming = False
+        if self.live:
+            print("\r\033[2K", end="", flush=True)
+            self.live = False
+
+    def status(self, live=False) -> None:
+        if live and not self.tty:
+            return
+        self.flush_line()
+        fields = [
+            f"对话 {self.turns} · 模型步 {self.step}",
+            f"上下文 {self.context}/{self.budget}",
+            f"本轮输入 {self.usage.get('prompt_tokens', '—')}",
+            f"输出 {self.usage.get('completion_tokens', '—')}",
+            f"缓存命中 {self.usage.get('prompt_cache_hit_tokens', '—')}",
+        ]
+        line = " · ".join(fields)
+        if live:
+            # Disable wrapping for the transient line, even on narrow terminals.
+            print(f"\033[?7l{self.styled(line, '2')}\033[?7h", end="", flush=True)
+        else:
+            print(self.styled(line, "2"))
+        self.live = live
 
     def emit(self, kind: str, detail: dict) -> None:
-        if kind == "model.text":
-            if not self.streaming:
-                print("Agent > ", end="")
-            print(detail["text"], end="", flush=True)
-            self.streaming = True
+        if kind == "model.delta":
             return
+        self.flush_line()
         if kind == "run.started":
-            print(f"  运行 {detail['run_id']}")
+            self.turns += 1
+            self.step = 0
+            self.context = "—"
+            self.usage = {}
+            if self.verbose:
+                print(f"  运行 {detail['run_id']}")
+        elif kind == "model.started":
+            self.step = detail["step"]
+            self.context = f"≈{detail['estimated_tokens']}"
+            self.status(live=True)
+        elif kind == "model.finished":
+            usage = detail["usage"] or {}
+            if isinstance(usage.get("prompt_tokens"), int):
+                self.context = str(usage["prompt_tokens"])
+            for key in ("prompt_tokens", "completion_tokens", "prompt_cache_hit_tokens"):
+                value = usage.get(key)
+                previous = self.usage.get(key, 0)
+                if isinstance(value, int) and isinstance(previous, int):
+                    self.usage[key] = previous + value
+                else:
+                    self.usage[key] = "—"
+        elif kind == "model.text":
+            print(self.styled("\nAgent > ", "1;32") + detail["text"])
+        elif kind == "model.truncated":
+            print("  · 达到单次输出上限，正在重试并拆分任务")
         elif kind == "tool.started":
-            self.flush_line()
-            print(f"  调用 {detail['tool']}")
+            if self.verbose or detail["tool"] != "finish_task":
+                line = tool_preview(
+                    detail["tool"], detail.get("arguments", "{}"), 240 if self.verbose else 110
+                )
+                print(self.styled(f"  · {line}", "2"), flush=True)
+                self.status(live=True)
         elif kind == "tool.finished":
-            summary = json.dumps(detail["result"], ensure_ascii=False)
-            print(f"  结果 {summary[:580]}")
+            result = detail["result"]
+            if self.verbose:
+                print("  结果 " + json.dumps(result, ensure_ascii=False))
+            elif result.get("error"):
+                print(f"  工具错误 · {result['error']}")
         elif kind == "context.compaction":
+            if detail["mode"] == "trim" and not self.verbose:
+                return
             self.flush_line()
             print(f"  上下文 {detail['mode']} · {detail['before']} → {detail['after']} 估算 token")
         elif kind == "memory.recall":
@@ -68,11 +153,13 @@ class Terminal:
         elif kind == "run.finished":
             self.flush_line()
             description = ": " + detail["detail"] if detail["detail"] else ""
-            print(f"  运行 {detail['status']}{description}")
+            if self.verbose or detail["status"] != "completed":
+                print(f"  运行 {detail['status']}{description}")
+            self.status()
 
     def prompt(self) -> str:
         self.flush_line()
-        return input("\n你 > ").strip()
+        return input(self.styled("\n你 > ", "1;36")).strip()
 
     async def wait_for_prompt(self) -> str:
         loop = asyncio.get_running_loop()
@@ -201,6 +288,7 @@ def _args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--browser", action="store_true", help="Connect to BROWSER_CDP_URL")
     parser.add_argument("--workspace", type=Path, help="Workspace for new sessions")
     parser.add_argument("--prompt", help="Run one instruction and exit")
+    parser.add_argument("--verbose", action="store_true", help="Show detailed tool results")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("sessions", help="List saved sessions")
     replay = commands.add_parser("replay", help="Show recorded events for one run")
@@ -271,9 +359,10 @@ def _interact(loop, store: SessionStore, session_id: str, settings: Settings, ar
                 preview = " ".join((message["content"] or "").split())
                 if preview:
                     print(f"  {label} > {preview[:300]}{'…' if len(preview) > 300 else ''}")
-    print(f"会话 {session_id} · {session['title'] or '新会话'}")
-    print(f"工作区 {settings.workspace} · /exit 退出，Ctrl+C 取消运行")
-    terminal = Terminal()
+    terminal = Terminal(args.verbose, store.run_count(session_id), settings.context_tokens)
+    print(terminal.styled(f"会话 {session_id} · {session['title'] or '新会话'}", "1;35"))
+    workspace_label = terminal.styled(f"工作区 {settings.workspace}", "1;34")
+    print(f"{workspace_label} · /verbose 切换详情，/exit 退出，Ctrl+C 取消运行")
     processes = Processes(Workspace(settings.workspace, settings.data))
     try:
         return _prompt_loop(loop, store, session_id, settings, args, terminal, processes)
@@ -286,7 +375,10 @@ def _prompt_loop(loop, store, session_id, settings, args, terminal, processes) -
         request = args.prompt if args.prompt is not None else loop.run(terminal.wait_for_prompt())
         if request == "/exit":
             return 0
-        if request == "/title":
+        if request == "/verbose" and args.prompt is None:
+            terminal.verbose = not terminal.verbose
+            print("显示模式 · " + ("详细" if terminal.verbose else "简略"))
+        elif request == "/title":
             print(store.get(session_id)["title"] or "新会话")
         elif request and len(request) <= MAX_REQUEST_CHARS:
             try:

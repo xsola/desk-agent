@@ -107,6 +107,45 @@ def test_budget_prevents_model_from_running_unadvertised_tools(tmp_path):
     store.close()
 
 
+def test_stale_plan_review_prevents_more_execution_and_accepts_finish(tmp_path, monkeypatch):
+    monkeypatch.setattr("desk_agent.runtime.PLAN_REVIEW_INTERVAL", 1)
+    store = SessionStore(tmp_path / "sessions.sqlite")
+    session = store.create(tmp_path / "workspace")
+    step = {"task": "Inspect directory", "status": "in_progress"}
+    done = {**step, "status": "done", "evidence": "Directory listing received"}
+    model = ScriptedModel([
+        ModelReply(calls=[call("update_plan", {"steps": [step]}, 1)]),
+        ModelReply(calls=[call("list_files", {}, 2)]),
+        ModelReply(calls=[call("write_file", {"path": "extra", "content": "bad"}, 3)]),
+        ModelReply(calls=[call("update_plan", {"steps": [done]}, 4),
+                          call("finish_task", {"outcome": "completed", "summary": "done"}, 5)]),
+    ])
+    assert asyncio.run(make_runtime(tmp_path, model, store, session).run("Inspect")) == "completed"
+    assert "Reconcile the plan now" in model.requests[2][-1]["content"]
+    assert not (tmp_path / "workspace" / "extra").exists()
+    store.close()
+
+
+def test_file_image_only_sent_until_consumed(tmp_path):
+    from PIL import Image
+
+    store = SessionStore(tmp_path / "sessions.sqlite")
+    session = store.create(tmp_path / "workspace")
+    model = ScriptedModel([
+        ModelReply(calls=[call("read_image", {"path": "view.png"}, 1)]),
+        ModelReply(finish_reason="length"),
+        ModelReply(calls=[call("list_files", {}, 2)]),
+        ModelReply(calls=[call("finish_task", {"outcome": "completed", "summary": "ok"}, 3)]),
+    ])
+    runtime = make_runtime(tmp_path, model, store, session)
+    Image.new("RGB", (12, 12)).save(tmp_path / "workspace" / "view.png")
+    assert asyncio.run(runtime.run("Inspect view.png")) == "completed"
+    assert [any(isinstance(m.get("content"), list) for m in req) for req in model.requests] == [
+        False, True, True, False,
+    ]
+    store.close()
+
+
 def test_empty_truncated_and_missing_finish_are_retried(tmp_path):
     store = SessionStore(tmp_path / "state.sqlite")
     session = store.create(tmp_path / "workspace")
@@ -117,18 +156,20 @@ def test_empty_truncated_and_missing_finish_are_retried(tmp_path):
                 calls=[call("write_file", {"path": "truncated.txt", "content": "bad"}, 1)],
                 finish_reason="length",
             ),
-            ModelReply(calls=[call("list_files", {}, 2)]),
+            ModelReply(calls=[call("list_files", {"purpose": "查看目录"}, 2)]),
+            ModelReply(finish_reason="length"),
             ModelReply("I think I am done."),
             ModelReply(
                 calls=[call("finish_task", {"outcome": "completed", "summary": "Verified"}, 3)]
             ),
         ]
     )
-    runtime = make_runtime(tmp_path, model, store, session, steps=6)
+    runtime = make_runtime(tmp_path, model, store, session, steps=7)
     assert asyncio.run(runtime.run("Inspect the workspace")) == "completed"
-    assert "empty response" in model.requests[1][0]["content"]
-    assert "length" in model.requests[2][0]["content"]
-    assert "omitted" in model.requests[4][0]["content"]
+    assert "empty response" in model.requests[1][-1]["content"]
+    assert "length" in model.requests[2][-1]["content"]
+    assert "length" in model.requests[4][-1]["content"]
+    assert "omitted" in model.requests[5][-1]["content"]
     assert not (tmp_path / "workspace" / "truncated.txt").exists()
     store.close()
 

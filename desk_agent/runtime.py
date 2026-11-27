@@ -23,6 +23,8 @@ from desk_agent.skills import Skills
 from desk_agent.tools.process import Processes
 from desk_agent.tools.registry import Registry, object_schema, string
 
+PLAN_REVIEW_INTERVAL = 12
+
 
 class Runtime:
     def __init__(
@@ -64,8 +66,8 @@ class Runtime:
         trace = RunTrace(self.traces, run_id)
 
         def emit(kind: str, detail: dict) -> None:
-            if kind != "model.text":
-                trace.write(kind, detail)
+            if kind not in {"model.text", "model.delta"}:
+                trace.write(kind, {k: v for k, v in detail.items() if k != "arguments"})
             self.display(kind, detail)
 
         emit("run.started", {"session_id": self.session_id, "run_id": run_id})
@@ -79,7 +81,8 @@ class Runtime:
         plan = Plan()
         self.registry.add(
             "update_plan",
-            "Track subgoals and evidence. Give a reason when revising.",
+            "Keep task names verbatim on status updates. Supply reason when renaming, adding "
+            "or dropping tasks. Mark verified steps done with evidence.",
             PLAN_PARAMETERS,
             plan.update,
         )
@@ -146,6 +149,8 @@ class Runtime:
         finally:
             self.store.close_pending_calls(self.session_id, run_id, detail)
             self.store.finish(self.session_id, run_id, status, detail, answer)
+            if answer and answer.get("content"):
+                emit("model.text", {"text": answer["content"]})
             emit("run.finished", {"status": status, "detail": detail})
             if title_task is not None:
                 if status in {"cancelled", "failed", "timeout"}:
@@ -161,7 +166,6 @@ class Runtime:
         plan: Plan,
         emit: Emit,
     ) -> tuple[str, str, Message | None]:
-        all_tools = self.registry.schemas()
         recalled = memory.recall(request)
         if recalled:
             emit("memory.recall", {"count": len(recalled)})
@@ -169,7 +173,9 @@ class Runtime:
         correction = ""
         retries: set[str] = set()
         warnings: set[int] = set()
+        last_review = 0
         attachments = ObservationWindow(keep=8, interval=2)
+        file_images = ObservationWindow(keep=8, interval=2)
         fingerprints: dict[str, tuple[str, int]] = {}
         loop_notices: list[str] = []
         seen_ids = {
@@ -185,9 +191,23 @@ class Runtime:
                 correction = ""
                 retries.clear()
             finish_only = used_tools and step == self.max_steps
-            schema = [self.registry.tools["finish_task"].schema] if finish_only else all_tools
+            review_due = bool(plan.steps) and step - last_review > PLAN_REVIEW_INTERVAL
+            allowed = self.registry.tools.keys()
+            if finish_only:
+                allowed = ("finish_task",)
+            elif review_due:
+                allowed = ("update_plan", "finish_task")
+            schema = [self.registry.tools[name].schema for name in allowed]
             notices = list(loop_notices)
             loop_notices.clear()
+            if review_due and not finish_only:
+                last_review = step
+                notices.append(
+                    "Reconcile the plan now using results already in history. Mark verified "
+                    "deliverables done; identify a concrete missing requirement for each open "
+                    "step. Keep existing task names or give a revision reason. If the request "
+                    "is satisfied, call update_plan and finish_task together."
+                )
             if correction:
                 notices.append(correction)
                 correction = ""
@@ -217,7 +237,7 @@ class Runtime:
             if finish_only:
                 emit("run.budget", {"remaining": 0, "stage": "finish_only"})
                 notices.append("Step budget ends now. Call finish_task with the actual progress.")
-            visuals = list(attachments.items)
+            visuals = [*attachments.items, *file_images.items]
             if self.desktop:
                 visuals = self.desktop.recent_observations() + visuals
             messages = await self.context.assemble(
@@ -231,12 +251,12 @@ class Runtime:
                 observations=visuals,
                 notices=notices,
             )
-            emit("model.started", {"step": step})
+            emit("model.started", {"step": step, "estimated_tokens": self.context.last_estimate})
             started = time.monotonic()
             reply = await self.model.turn(
                 messages,
                 schema,
-                lambda piece: emit("model.text", {"text": piece}),
+                lambda piece: emit("model.delta", {"text": piece}),
             )
             self.context.compaction.observe_usage(self.context.last_estimate, reply.usage)
             emit(
@@ -261,9 +281,21 @@ class Runtime:
                 reason = reply.finish_reason if reply.finish_reason != "stop" else "empty response"
                 if reason in {"length", "empty response"} and reason not in retries:
                     retries.add(reason)
-                    correction = f"Previous response ended with {reason}. Retry with a short reply."
+                    correction = (
+                        "Previous response ended with length. The partial response was discarded. "
+                        "Split the work. Send one small complete tool call now, then continue "
+                        "with separate modules or edit_file in later steps."
+                        if reason == "length"
+                        else "Previous response was an empty response. Retry with a short reply."
+                    )
+                    if reason == "length":
+                        emit("model.truncated", {})
                     continue
+                if reason == "length":
+                    return self._progress(run_id, plan, "模型连续达到单次输出上限。", emit)
                 return self._progress(run_id, plan, f"The model stopped with {reason}.", emit)
+            retries.discard("length")
+            file_images.clear()
             message: Message = {"role": "assistant", "content": reply.text or None}
             if not reply.calls:
                 if used_tools:
@@ -300,24 +332,39 @@ class Runtime:
                     result = {"status": "not_executed", "reason": "new_user_instruction"}
                 elif plan.outcome or (finish_only and call.name != "finish_task"):
                     result = {"error": "task_is_finishing", "message": "No further action allowed."}
+                elif review_due and call.name not in allowed:
+                    result = {"error": "plan_review_due", "message": "Update the plan or finish."}
                 elif desktop_action and desktop_seen:
                     result = {
                         "error": "one_desktop_call_per_step",
                         "message": "Inspect the latest observation before another desktop call.",
                     }
                 else:
-                    if self.desktop and call.name == "process_run":
+                    if self.desktop and call.name in {"process_run", "process_once"}:
                         self.desktop.invalidate()
                     self.store.mark_dispatched(run_id, call.id)
-                    emit("tool.started", {"tool": call.name, "call_id": call.id})
+                    emit(
+                        "tool.started",
+                        {"tool": call.name, "call_id": call.id, "arguments": call.arguments},
+                    )
                     tool_result = await self.registry.call(call.name, call.arguments)
                     result = tool_result.data
+                    if call.name == "update_plan":
+                        if "error" not in result:
+                            last_review = step
+                        else:
+                            loop_notices.append(
+                                "Plan update rejected. Correct the arguments now using the "
+                                "existing evidence; do not rerun checks to fix a plan update."
+                            )
                     if tool_result.image_url and not desktop_action:
                         label = str(result.get("path") or result.get("url") or call.name)[:350]
-                        attachments.append(
+                        window = file_images if call.name == "read_image" else attachments
+                        window.append(
                             Observation(
                                 f"Visual attachment (tool data): {label}", tool_result.image_url
-                            )
+                            ),
+                            replace_label=call.name == "read_image",
                         )
                     if self._repeated(fingerprints, call.name, call.arguments, result):
                         emit("tool.repetition", {"tool": call.name})
@@ -357,7 +404,6 @@ class Runtime:
                     plan.outcome = plan.summary = ""
                     retries.clear()
                     continue
-                emit("model.text", {"text": plan.summary})
                 return plan.outcome, "", {"role": "assistant", "content": plan.summary}
         await self._seal_incomplete(run_id, emit)
         return self._progress(run_id, plan, "Step budget reached.", emit)
@@ -410,6 +456,13 @@ class Runtime:
             or name in {"read_file", "write_file", "edit_file", "search_files", "glob_files"}
         ) or name in {"process_poll", "process_log", "process_list"}:
             return False
+        try:
+            params = json.loads(arguments)
+            if isinstance(params, dict):
+                params.pop("purpose", None)
+                arguments = json.dumps(params, sort_keys=True)
+        except ValueError:
+            pass
         arguments = re.sub(r"p\d+(e\d+)", r"\1", arguments)
         normalized = {
             key: value
@@ -449,7 +502,6 @@ class Runtime:
         if observed:
             lines.extend(["Recent tool outcomes:", *observed])
         summary = "\n".join(lines)
-        emit("model.text", {"text": summary})
         return "incomplete", reason, {"role": "assistant", "content": summary}
 
     @staticmethod
@@ -461,6 +513,6 @@ class Runtime:
         }
         if name == "read_file":
             preview["characters"] = len(data.get("content", ""))
-        if name == "process_run" and data.get("output"):
+        if name in {"process_run", "process_once"} and data.get("output"):
             preview["output_tail"] = data["output"][-500:]
         return preview

@@ -36,6 +36,7 @@ class Registry:
     def add(self, name: str, description: str, schema: dict, handler: Handler) -> None:
         if name in self.tools:
             raise ValueError(f"Duplicate tool: {name}")
+        schema = {**schema, "properties": {**schema.get("properties", {}), "purpose": string(160)}}
         Draft202012Validator.check_schema(schema)
         self.tools[name] = RegisteredTool(
             {
@@ -62,6 +63,7 @@ class Registry:
                 raise ValueError("Tool arguments exceed 64 Ki characters.")
             args = json.loads(arguments)
             tool.validator.validate(args)
+            args.pop("purpose", None)
         except (ValueError, ValidationError) as exc:
             return ToolResult(
                 {

@@ -240,6 +240,11 @@ class SessionStore:
         # Negative keys distinguish final outcomes from compaction checkpoints at the same seq.
         self._archive(session_id, -last["seq"], f"{status}: {answer['content']}", inputs)
 
+    def run_count(self, session_id: str) -> int:
+        return self.db.execute(
+            "SELECT COUNT(*) FROM runs WHERE session_id = ?", (session_id,)
+        ).fetchone()[0]
+
     def last_run(self, session_id: str) -> sqlite3.Row | None:
         return self.db.execute(
             "SELECT * FROM runs WHERE session_id = ? ORDER BY rowid DESC LIMIT 1",

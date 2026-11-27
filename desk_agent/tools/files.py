@@ -92,6 +92,9 @@ class Workspace:
 
     def _walk_files(self, path: str):
         directory = self.path(path)
+        if directory.is_file():
+            yield directory.relative_to(self.root).as_posix(), directory
+            return
         if not directory.is_dir():
             raise ValueError("Provide a workspace directory.")
         count = 0

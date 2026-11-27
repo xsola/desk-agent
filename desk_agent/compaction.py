@@ -75,6 +75,17 @@ class Compaction:
             size = overhead + anchor_cost + estimate(summary)
             size += estimate([msg for _, msg in history])
         if size <= budget:
+            # Give the model a chance to inspect the latest tool batch in full. Shortening a
+            # freshly read source file before its first use can trigger redundant reads.
+            end = len(records)
+            while end and records[end - 1][1]["role"] == "tool":
+                end -= 1
+            if history[end:] != records[end:]:
+                restored = history[:end] + records[end:]
+                restored_size = overhead + anchor_cost + estimate(summary)
+                restored_size += estimate([msg for _, msg in restored])
+                if restored_size <= budget:
+                    history, size = restored, restored_size
             if history != records:
                 emit(
                     "context.compaction",
