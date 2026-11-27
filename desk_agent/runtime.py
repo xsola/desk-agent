@@ -88,7 +88,8 @@ class Runtime:
         )
         self.registry.add(
             "finish_task",
-            "End the task with a user-facing summary and the verified outcome.",
+            "End the task. The summary is shown verbatim: follow the user's requested answer "
+            "format exactly. Include supporting details only when that format permits them.",
             object_schema(
                 {"outcome": {"enum": ["completed", "incomplete"]}, "summary": string(2500)},
                 "outcome",

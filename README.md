@@ -1,6 +1,12 @@
 # Desk Agent
 
-Desk Agent 是一个小型 Python Agent Runtime。它用 DeepSeek 在同一个执行循环里读写工作区、运行 Python 脚本，并通过 MCP 操作 Windows 桌面。终端显示工具调用、结果摘要和任务状态。退出后可以恢复以前的多轮会话。
+Desk Agent 是一个使用 DeepSeek 的命令行 Agent，可以读写工作区、运行 Python 脚本，并在退出后恢复会话。文件和进程工具在本仓库实现。**只有启用 Windows 桌面操作时，才需要另一个项目 [Desktop MCP](https://github.com/xsola/desktop-mcp)**。
+
+| 想做什么 | 启动方式 | 工具来源与依赖 |
+|---|---|---|
+| 查本机信息、处理文件、编写并运行程序 | `python run_agent.py` | Desk Agent 内置工作区和 Python 工具 |
+| 截屏、点击、滚动、按键或输入文字 | `python run_agent.py --desktop` | 在工作区工具基础上，通过 stdio 调用本机 Desktop MCP 服务 |
+| 读取网页、操作标签页和页面元素 | `python run_agent.py --browser` | Playwright 通过 CDP 连接浏览器；可与 `--desktop` 同时启用 |
 
 ## 快速开始
 
@@ -46,16 +52,41 @@ python run_agent.py control SESSION_ID resume
 
 工作区图片交给模型查看一次。文件更新后可用 `read_image` 读取新版本。详细模式会显示常规工具结果裁剪（`trim`），生成历史摘要等事件在简略模式下也会显示。
 
-## 用 Notepad 跑一次混合任务
+## 接入 Windows 桌面工具
 
-1. 在 Windows 的交互式桌面安装并配置单独的 `desktop-mcp` 项目。默认从同级目录 `../desktop-mcp/run_mcp.py` 启动，优先使用其虚拟环境。目录不同时在 `.env` 中设置 `DESKTOP_MCP_SCRIPT` 和 `DESKTOP_MCP_PYTHON`。设备服务需提供 `list_displays`、`screenshot`、`click`、`scroll`、`press_key`、`type_text` 工具。
-2. 把示例 CSV 放入工作区，再启用桌面工具：
+Desk Agent 安装时会带上 Python 的 `mcp` 客户端 SDK。提供屏幕和键鼠工具的 `desktop-mcp` 服务端需要单独安装。使用 Windows 10 1703 或更新版本、Python 3.11+，并在当前用户的交互式桌面中运行。[Desktop MCP 安装说明](https://github.com/xsola/desktop-mcp#readme)
+
+默认布局是 `desk-agent` 和 `desktop-mcp` 两个目录同级。首次安装时，从 `desk-agent` 根目录运行以下 PowerShell 命令。如果同级目录已有 `desktop-mcp` 源码，可从创建虚拟环境那行开始。
+
+```powershell
+git clone https://github.com/xsola/desktop-mcp.git ../desktop-mcp
+python -m venv ../desktop-mcp/.venv
+../desktop-mcp/.venv/Scripts/python.exe -m pip install -r ../desktop-mcp/requirements.txt
+../desktop-mcp/.venv/Scripts/python.exe ../desktop-mcp/run_mcp.py --version
+```
+
+同级布局可直接运行 `python run_agent.py --desktop`。收到任务后，Desk Agent 会启动 `run_mcp.py` 子进程，通过标准输入输出握手并发现工具，任务结束后关闭连接。服务端优先使用自己的虚拟环境；指定的解释器不存在时会回退到运行 Desk Agent 的 Python，此时该环境也需要安装服务端依赖。
+
+如果服务端位于其他目录，在 **desk-agent 的 `.env`** 中设置脚本和解释器路径。相对路径以 `desk-agent` 项目根目录为基准。
+
+```dotenv
+DESKTOP_MCP_SCRIPT=D:/tools/desktop-mcp/run_mcp.py
+DESKTOP_MCP_PYTHON=D:/tools/desktop-mcp/.venv/Scripts/python.exe
+```
+
+连接成功后，Desk Agent 会检查六个工具：`list_displays`、`screenshot`、`click`、`scroll`、`press_key` 和 `type_text`。启动时报 `Desktop MCP script was not found`，检查 `DESKTOP_MCP_SCRIPT`；报 `Desktop MCP is missing tools`，核对服务端入口和它提供的工具。
+
+### 用 Notepad 跑一次混合任务
+
+在 `desk-agent` 根目录操作。
+
+1. 把示例 CSV 放入工作区，再启用桌面工具。
 
    ```sh
    python -c "from pathlib import Path; from shutil import copyfile; workspace = Path('workspace'); workspace.mkdir(exist_ok=True); copyfile('evals/sales.csv', workspace / 'sales.csv')"
    python run_agent.py --desktop
    ```
-3. 输入下面的指令：
+2. 输入下面的指令。
 
    > 用 text-report Skill，编写并运行 Python 脚本，把 sales.csv 的行数和金额合计写到 report.txt。金额保留两位小数。用 Notepad 打开报表并根据截图核对结果。
 
@@ -121,3 +152,7 @@ python evals/report.py
 用 `python run_agent.py replay <run_id>` 查看记录事件，运行 ID 是轨迹文件的文件名（不含扩展名）。
 
 本地 `.env`、运行数据、工作区和虚拟环境均被 Git 忽略。分享项目时使用 `.env.example` 配置模板和 `evals/sales.csv` 演示数据。
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)。
