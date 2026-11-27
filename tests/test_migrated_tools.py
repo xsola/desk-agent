@@ -4,6 +4,7 @@ import pytest
 from PIL import Image
 
 from desk_agent.tools.files import Workspace
+from desk_agent.tools.process import Processes
 
 
 def test_file_tools_keep_search_edit_and_images_in_workspace(tmp_path):
@@ -23,5 +24,43 @@ def test_file_tools_keep_search_edit_and_images_in_workspace(tmp_path):
         assert image.image_url.startswith("data:image/jpeg;base64,")
         with pytest.raises(ValueError):
             await workspace.read_image("../plot.png")
+
+    asyncio.run(exercise())
+
+
+def test_background_handle_supports_stdin_logs_timeout_and_cleanup(tmp_path):
+    async def exercise():
+        workspace = Workspace(tmp_path)
+        await workspace.write("echo.py", "print('received: ' + input('Ready: '), flush=True)")
+        await workspace.write("slow.py", "import time\ntime.sleep(60)\n")
+
+        async def wait_for(handle, status):
+            async with asyncio.timeout(12):
+                while (await processes.poll(handle))["status"] != status:
+                    await asyncio.sleep(0.03)
+
+        processes = Processes(workspace)
+        try:
+            echoed = await processes.run("echo.py", background=True)
+            handle = echoed["handle"]
+            assert echoed["status"] == "running"
+            assert (await processes.list_jobs())["processes"][0]["handle"] == handle
+            async with asyncio.timeout(8):
+                while not any(item.get("output_available") for item in processes.notices()):
+                    await asyncio.sleep(0.03)
+            assert "Ready:" in (await processes.log(handle))["output"]
+            assert (await processes.write_input(handle, "hello\n"))["bytes"] == 6
+            await wait_for(handle, "exited")
+            assert "received: hello" in (await processes.log(handle))["output"]
+            assert {"handle": handle, "script": "echo.py", "status": "exited", "exit_code": 0} in (
+                processes.notices()
+            )
+            slow = await processes.run("slow.py", background=True, timeout_seconds=1)
+            await wait_for(slow["handle"], "timeout")
+            active = await processes.run("slow.py", background=True)
+            assert (await processes.kill(active["handle"]))["status"] == "stopped"
+        finally:
+            await processes.close()
+        assert all(job.process.returncode is not None for job in processes.jobs.values())
 
     asyncio.run(exercise())
