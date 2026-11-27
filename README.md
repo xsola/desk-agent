@@ -105,7 +105,7 @@ flowchart TD
 | [桌面控制](desk_agent/desktop/controller.py) | 桌面动作依赖最新截图，执行后补拍。桌面截图积累到 11 张时保留最近 3 张，普通视觉附件积累到 10 张时保留最近 8 张；上下文不足时优先移除历史图片。近期截图供比较，可对最新截图的局部区域做坐标精修。连续相同动作且画面不变时拦截重复动作。 |
 | [DeepSeek 适配](desk_agent/models/deepseek.py) 与 [事件](desk_agent/events.py) | 组装流式函数参数，解析用量。保存工具耗时、运行终态、压缩前后估算量等运行信息，截图只在当前运行的内存中维护。 |
 
-可在 `.env` 中设置 `AGENT_CONTEXT_TOKENS`（默认 150000）、`AGENT_MAX_STEPS`（默认 100）、`AGENT_SUMMARY_MODEL`（默认沿用主模型）和 `AGENT_SUMMARY_TOKENS`（默认 900）。整次运行默认最多 7200 秒（`AGENT_RUN_TIMEOUT`）。主循环的模型请求遇到临时故障最多尝试 3 次（`AGENT_MODEL_ATTEMPTS`，含首次），每次上限 600 秒（`AGENT_MODEL_TIMEOUT`），流连续 30 秒没有数据事件则中断本次尝试（`AGENT_STREAM_IDLE_TIMEOUT`）。每轮记录的实际 token 用量来自模型响应，汇总不计辅助标题、摘要和坐标精修调用。
+单次主模型回复的输出上限由 `AGENT_OUTPUT_TOKENS` 控制（默认 32000）。可在 `.env` 中设置 `AGENT_CONTEXT_TOKENS`（默认 150000）、`AGENT_MAX_STEPS`（默认 100）、`AGENT_SUMMARY_MODEL`（默认沿用主模型）和 `AGENT_SUMMARY_TOKENS`（默认 900）。整次运行默认最多 7200 秒（`AGENT_RUN_TIMEOUT`）。主循环的模型请求遇到临时故障最多尝试 3 次（`AGENT_MODEL_ATTEMPTS`，含首次），每次上限 600 秒（`AGENT_MODEL_TIMEOUT`），流连续 30 秒没有数据事件则中断本次尝试（`AGENT_STREAM_IDLE_TIMEOUT`）。每轮记录的实际 token 用量来自模型响应，汇总不计辅助标题、摘要和坐标精修调用。
 
 ## 验证与评测
 

@@ -26,10 +26,12 @@ class DeepSeek:
         attempts: int = 3,
         attempt_timeout: float = 600,
         idle_timeout: float = 30,
+        output_tokens: int = 32000,
     ):
         self.attempts = attempts
         self.attempt_timeout = attempt_timeout
         self.idle_timeout = idle_timeout
+        self.output_tokens = output_tokens
         self.client = client
         self.headers = {"Authorization": f"Bearer {key}"}
         self.model = model
@@ -71,7 +73,7 @@ class DeepSeek:
 
     async def _stream_turn(self, messages, tools, on_text) -> ModelReply:
         body = {
-            **self._body(messages, 3072),
+            **self._body(messages, self.output_tokens),
             "stream": True,
             "stream_options": {"include_usage": True},
         }

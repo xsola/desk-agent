@@ -23,6 +23,7 @@ class Settings:
     summary_model: str | None = None
     summary_tokens: int = 900
     browser_endpoint: str | None = None
+    output_tokens: int = 32000
 
     @classmethod
     def load(
@@ -61,6 +62,7 @@ class Settings:
             key=values.get("DEEPSEEK_API_KEY") or "",
             model=values.get("DEEPSEEK_MODEL") or "deepseek-flash",
             context_tokens=integer("AGENT_CONTEXT_TOKENS", 150000, 4000, 150000),
+            output_tokens=integer("AGENT_OUTPUT_TOKENS", 32000, 256, 65536),
             max_steps=integer("AGENT_MAX_STEPS", 100, 2, 100),
             model_attempts=integer("AGENT_MODEL_ATTEMPTS", 3, 1, 10),
             model_timeout=integer("AGENT_MODEL_TIMEOUT", 600, 1, 3600),

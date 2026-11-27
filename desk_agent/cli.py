@@ -127,6 +127,7 @@ async def execute(
             settings.model_attempts,
             settings.model_timeout,
             settings.stream_idle_timeout,
+            settings.output_tokens,
         )
         summary = (
             DeepSeek(client, settings.key, settings.summary_model)
