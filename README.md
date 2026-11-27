@@ -1,6 +1,8 @@
 # Desk Agent
 
-Desk Agent 是一个使用 DeepSeek 的命令行 Agent，可以读写工作区、运行 Python 脚本，并在退出后恢复会话。文件和进程工具在本仓库实现。**只有启用 Windows 桌面操作时，才需要另一个项目 [Desktop MCP](https://github.com/xsola/desktop-mcp)**。
+Desk Agent 是一个使用 DeepSeek 的命令行 Agent，可以读写工作区、运行 Python 脚本，并在退出后恢复会话。默认运行 `python run_agent.py` 即可使用本仓库内置的文件和进程工具。
+
+**想让 Agent 截屏或操作鼠标键盘？** 桌面工具由独立的 GitHub 仓库 [xsola/desktop-mcp](https://github.com/xsola/desktop-mcp) 提供。首次使用请先按[桌面安装步骤](#接入-windows-桌面工具)将它克隆到本机并安装依赖，再从本仓库运行 `python run_agent.py --desktop`。每次执行桌面任务时，Desk Agent 会自动启动本机的 MCP 服务子进程。
 
 | 想做什么 | 启动方式 | 工具来源与依赖 |
 |---|---|---|
@@ -63,9 +65,10 @@ git clone https://github.com/xsola/desktop-mcp.git ../desktop-mcp
 python -m venv ../desktop-mcp/.venv
 ../desktop-mcp/.venv/Scripts/python.exe -m pip install -r ../desktop-mcp/requirements.txt
 ../desktop-mcp/.venv/Scripts/python.exe ../desktop-mcp/run_mcp.py --version
+python run_agent.py --desktop
 ```
 
-同级布局可直接运行 `python run_agent.py --desktop`。收到任务后，Desk Agent 会启动 `run_mcp.py` 子进程，通过标准输入输出握手并发现工具，任务结束后关闭连接。服务端优先使用自己的虚拟环境；指定的解释器不存在时会回退到运行 Desk Agent 的 Python，此时该环境也需要安装服务端依赖。
+最后一行使用 Desk Agent 的 Python 启动交互会话。收到任务后，Desk Agent 会用服务端解释器运行 `run_mcp.py`，通过标准输入输出握手并发现工具，任务结束后关闭连接。服务端优先使用自己的虚拟环境；指定的解释器不存在时会回退到运行 Desk Agent 的 Python，此时该环境也需要安装服务端依赖。
 
 如果服务端位于其他目录，在 **desk-agent 的 `.env`** 中设置脚本和解释器路径。相对路径以 `desk-agent` 项目根目录为基准。
 
