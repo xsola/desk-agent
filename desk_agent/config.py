@@ -13,7 +13,8 @@ class Settings:
     key: str = field(repr=False)
     model: str = "deepseek-flash"
     context_tokens: int = 12000
-    max_steps: int = 24
+    max_steps: int = 100
+    run_timeout: int = 7200
     desktop_script: Path | None = None
     desktop_python: Path | None = None
     summary_model: str | None = None
@@ -57,7 +58,8 @@ class Settings:
             key=values.get("DEEPSEEK_API_KEY") or "",
             model=values.get("DEEPSEEK_MODEL") or "deepseek-flash",
             context_tokens=integer("AGENT_CONTEXT_TOKENS", 12000, 4000, 100000),
-            max_steps=integer("AGENT_MAX_STEPS", 24, 2, 100),
+            max_steps=integer("AGENT_MAX_STEPS", 100, 2, 100),
+            run_timeout=integer("AGENT_RUN_TIMEOUT", 7200, 1, 86400),
             desktop_script=script,
             desktop_python=python,
             summary_model=values.get("AGENT_SUMMARY_MODEL") or None,

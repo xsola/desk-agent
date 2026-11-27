@@ -152,6 +152,7 @@ async def execute(
             settings.max_steps,
             desktop,
             processes,
+            run_timeout=settings.run_timeout,
         )
         return await runner.run(request)
 

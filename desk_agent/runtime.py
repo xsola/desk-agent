@@ -38,6 +38,7 @@ class Runtime:
         max_steps: int,
         desktop: Desktop | None = None,
         processes: Processes | None = None,
+        run_timeout: int = 7200,
     ):
         self.model = model
         self.store = store
@@ -48,6 +49,7 @@ class Runtime:
         self.traces = traces
         self.display = emit
         self.max_steps = max_steps
+        self.run_timeout = run_timeout
         self.desktop = desktop
         self.processes = processes
         self.control_cursor = 0
@@ -120,7 +122,7 @@ class Runtime:
         detail = ""
         answer = None
         try:
-            async with asyncio.timeout(480):
+            async with asyncio.timeout(self.run_timeout):
                 status, detail, answer = await self._drive(run_id, request, memory, plan, emit)
         except asyncio.CancelledError:
             status, detail = "cancelled", "Run cancelled. Verify uncertain actions before retrying."
