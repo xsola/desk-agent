@@ -100,12 +100,12 @@ flowchart TD
 | [运行循环](desk_agent/runtime.py) 与 [规划](desk_agent/planning.py) | 工具串行执行，运行中可插话或接管。预算预警后进入收尾，漏调完成工具、空响应和截断可有限重试。 |
 | [上下文](desk_agent/context.py) 与 [压缩](desk_agent/compaction.py) | 优先缩减旧工具结果，之后按组增量摘要，保护当前指令和最近工具交互。原始消息留在 SQLite，预算用模型使用量校准。 |
 | [会话](desk_agent/sessions/store.py) 与 [标题](desk_agent/sessions/titles.py) | 保存持久会话、运行及工具消息。恢复未完成运行时保留未知结果，一次只允许一个进程操作同一会话。 |
-| [记忆](desk_agent/memory.py) 与 [Skill](desk_agent/skills.py) | 显式记忆可自动召回，压缩成功的历史任务可用 `search_history` 查询。两者按英文词和中文二元组匹配。Skill 从本地 Markdown 加载，设备端提供 `list_skills` 和 `read_skill` 时也可按需读取。 |
+| [记忆](desk_agent/memory.py) 与 [Skill](desk_agent/skills.py) | 显式记忆可自动召回，历史压缩摘要和已结束任务的答复可用 `search_history` 查询。两者按英文词和中文二元组匹配。Skill 从本地 Markdown 加载，设备端提供 `list_skills` 和 `read_skill` 时也可按需读取。 |
 | [文件](desk_agent/tools/files.py)、[进程](desk_agent/tools/process.py) 和 [浏览器](desk_agent/tools/browser.py) | 文件支持精确编辑、搜索、路径匹配和图片读取。后台 Python 脚本支持查询、日志、输入和停止。CDP 浏览器工具按连接启用。 |
-| [桌面控制](desk_agent/desktop/controller.py) | 桌面动作依赖最新截图，执行后补拍。近期截图供比较，可对最新截图的局部区域做坐标精修。连续相同动作且画面不变时拦截重复动作。 |
+| [桌面控制](desk_agent/desktop/controller.py) | 桌面动作依赖最新截图，执行后补拍。桌面截图积累到 11 张时保留最近 3 张，普通视觉附件积累到 10 张时保留最近 8 张；上下文不足时优先移除历史图片。近期截图供比较，可对最新截图的局部区域做坐标精修。连续相同动作且画面不变时拦截重复动作。 |
 | [DeepSeek 适配](desk_agent/models/deepseek.py) 与 [事件](desk_agent/events.py) | 组装流式函数参数，解析用量。保存工具耗时、运行终态、压缩前后估算量等运行信息，截图只在当前运行的内存中维护。 |
 
-可在 `.env` 中设置 `AGENT_CONTEXT_TOKENS`（默认 12000）、`AGENT_MAX_STEPS`（默认 24）、`AGENT_SUMMARY_MODEL`（默认沿用主模型）和 `AGENT_SUMMARY_TOKENS`（默认 900）。每轮记录的实际 token 用量来自模型响应，汇总不计辅助标题、摘要和坐标精修调用。
+可在 `.env` 中设置 `AGENT_CONTEXT_TOKENS`（默认 150000）、`AGENT_MAX_STEPS`（默认 100）、`AGENT_SUMMARY_MODEL`（默认沿用主模型）和 `AGENT_SUMMARY_TOKENS`（默认 900）。整次运行默认最多 7200 秒（`AGENT_RUN_TIMEOUT`）。主循环的模型请求遇到临时故障最多尝试 3 次（`AGENT_MODEL_ATTEMPTS`，含首次），每次上限 600 秒（`AGENT_MODEL_TIMEOUT`），流连续 30 秒没有数据事件则中断本次尝试（`AGENT_STREAM_IDLE_TIMEOUT`）。每轮记录的实际 token 用量来自模型响应，汇总不计辅助标题、摘要和坐标精修调用。
 
 ## 验证与评测
 
