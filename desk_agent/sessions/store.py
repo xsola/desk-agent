@@ -230,7 +230,8 @@ class SessionStore:
         if answer["role"] != "assistant" or answer.get("tool_calls") or not answer.get("content"):
             return
         inputs = [
-            row[0] for row in self.db.execute(
+            row[0]
+            for row in self.db.execute(
                 "SELECT json_extract(payload, '$.content') FROM messages WHERE run_id = ? "
                 "AND json_extract(payload, '$.role') = 'user' ORDER BY seq",
                 (run_id,),

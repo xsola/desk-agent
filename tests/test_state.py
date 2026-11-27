@@ -153,6 +153,7 @@ def test_short_task_history_survives_upgrade_and_reopen(tmp_path):
         store = SessionStore(path)
         hits = asyncio.run(Memory(store, second).search_history("ledger"))
         assert [entry["summary"] for entry in hits["matches"]] == ["completed: Saved q4.csv"]
+        assert hits["matches"][0]["matched_excerpt"] == "Export the ledger"
         assert store.get(first)["summary_through"] == 0
     store.close()
 

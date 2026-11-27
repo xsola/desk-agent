@@ -1,5 +1,7 @@
 import json
 import re
+from collections import Counter
+from math import log1p
 
 from desk_agent.sessions.store import SessionStore
 
@@ -45,17 +47,28 @@ class Memory:
 
     async def search_history(self, query: str) -> dict:
         terms = _terms(query)
-        scores: dict[int, int] = {}
-        for chunk in self.store.archive_chunks(self.session_id):
-            score = len(terms & _terms(chunk["content"]))
-            if score:
-                scores[chunk["id"]] = max(scores.get(chunk["id"], 0), score)
+        chunks = self.store.archive_chunks(self.session_id)
+        candidates = []
+        frequency = Counter()
+        for chunk in chunks:
+            overlap = terms & _terms(chunk["content"])
+            if overlap:
+                frequency.update(overlap)
+                candidates.append((chunk, overlap))
+        scores: dict[int, float] = {}
+        excerpts: dict[int, str] = {}
+        for chunk, overlap in candidates:
+            score = sum(log1p(len(chunks) / frequency[term]) for term in sorted(overlap))
+            if score > scores.get(chunk["id"], 0):
+                scores[chunk["id"]] = score
+                excerpts[chunk["id"]] = chunk["content"]
         matches = []
         for archive_id in sorted(scores, key=lambda item: (scores[item], item), reverse=True)[:3]:
             row = self.store.archive(archive_id)
             matches.append(
                 {
                     "source_session": row["session_id"],
+                    "matched_excerpt": excerpts[archive_id],
                     "summary": row["summary"][:1000],
                     "user_inputs": [entry[:240] for entry in json.loads(row["inputs"])[-2:]],
                 }
