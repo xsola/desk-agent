@@ -14,6 +14,9 @@ class Settings:
     model: str = "deepseek-flash"
     context_tokens: int = 150000
     max_steps: int = 100
+    model_attempts: int = 3
+    model_timeout: int = 600
+    stream_idle_timeout: int = 30
     run_timeout: int = 7200
     desktop_script: Path | None = None
     desktop_python: Path | None = None
@@ -59,6 +62,9 @@ class Settings:
             model=values.get("DEEPSEEK_MODEL") or "deepseek-flash",
             context_tokens=integer("AGENT_CONTEXT_TOKENS", 150000, 4000, 150000),
             max_steps=integer("AGENT_MAX_STEPS", 100, 2, 100),
+            model_attempts=integer("AGENT_MODEL_ATTEMPTS", 3, 1, 10),
+            model_timeout=integer("AGENT_MODEL_TIMEOUT", 600, 1, 3600),
+            stream_idle_timeout=integer("AGENT_STREAM_IDLE_TIMEOUT", 30, 1, 600),
             run_timeout=integer("AGENT_RUN_TIMEOUT", 7200, 1, 86400),
             desktop_script=script,
             desktop_python=python,

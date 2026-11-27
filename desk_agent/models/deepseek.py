@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Callable
 
@@ -12,8 +13,23 @@ class ModelError(Exception):
     pass
 
 
+class RetryableModelError(ModelError):
+    pass
+
+
 class DeepSeek:
-    def __init__(self, client: httpx.AsyncClient, key: str, model: str):
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        key: str,
+        model: str,
+        attempts: int = 3,
+        attempt_timeout: float = 600,
+        idle_timeout: float = 30,
+    ):
+        self.attempts = attempts
+        self.attempt_timeout = attempt_timeout
+        self.idle_timeout = idle_timeout
         self.client = client
         self.headers = {"Authorization": f"Bearer {key}"}
         self.model = model
@@ -41,6 +57,19 @@ class DeepSeek:
         tools: list[dict],
         on_text: Callable[[str], None],
     ) -> ModelReply:
+        for attempt in range(1, self.attempts + 1):
+            try:
+                async with asyncio.timeout(self.attempt_timeout):
+                    return await self._stream_turn(messages, tools, on_text)
+            except (RetryableModelError, httpx.TransportError, TimeoutError) as exc:
+                reason = str(exc) if isinstance(exc, ModelError) else type(exc).__name__
+                if attempt == self.attempts:
+                    raise ModelError(f"Model failed after {attempt} attempt(s): {reason}") from exc
+                on_text(f"\n[Model response interrupted; retrying {attempt + 1}/{self.attempts}]\n")
+                await asyncio.sleep(min(2 ** (attempt - 1), 8))
+        raise AssertionError("No model attempts configured")
+
+    async def _stream_turn(self, messages, tools, on_text) -> ModelReply:
         body = {
             **self._body(messages, 3072),
             "stream": True,
@@ -52,7 +81,12 @@ class DeepSeek:
         pending: dict[int, dict] = {}
         usage: dict = {}
         reason = ""
-        async with self.client.stream("POST", ENDPOINT, headers=self.headers, json=body) as reply:
+        async with (
+            asyncio.timeout(self.idle_timeout) as idle,
+            self.client.stream(
+                "POST", ENDPOINT, headers=self.headers, json=body, timeout=self.attempt_timeout
+            ) as reply,
+        ):
             self._validate(reply)
             async for line in reply.aiter_lines():
                 if not line.startswith("data:"):
@@ -63,6 +97,7 @@ class DeepSeek:
                 chunk = json.loads(payload)
                 if "error" in chunk:
                     raise ModelError("DeepSeek reported an error during streaming.")
+                idle.reschedule(asyncio.get_running_loop().time() + self.idle_timeout)
                 usage = chunk.get("usage") or usage
                 if not chunk.get("choices"):
                     continue
@@ -80,7 +115,7 @@ class DeepSeek:
                     part["name"] += function.get("name") or ""
                     part["args"] += function.get("arguments") or ""
         if not reason:
-            raise ModelError("The DeepSeek stream ended before a complete response.")
+            raise RetryableModelError("The DeepSeek stream ended before a complete response.")
         calls = [
             ToolCall(part["id"], part["name"], part["args"]) for _, part in sorted(pending.items())
         ]
@@ -101,4 +136,9 @@ class DeepSeek:
                 429: "The API is rate limiting requests.",
             }
             detail = explanations.get(response.status_code, "Check the model and request settings.")
-            raise ModelError(f"DeepSeek returned HTTP {response.status_code}. {detail}")
+            error = (
+                RetryableModelError
+                if response.status_code in {408, 429} or response.status_code >= 500
+                else ModelError
+            )
+            raise error(f"DeepSeek returned HTTP {response.status_code}. {detail}")

@@ -120,7 +120,14 @@ async def execute(
         if owns_processes:
             stack.push_async_callback(processes.close)
         client = await stack.enter_async_context(httpx.AsyncClient(timeout=45.0, trust_env=False))
-        model = DeepSeek(client, settings.key, settings.model)
+        model = DeepSeek(
+            client,
+            settings.key,
+            settings.model,
+            settings.model_attempts,
+            settings.model_timeout,
+            settings.stream_idle_timeout,
+        )
         summary = (
             DeepSeek(client, settings.key, settings.summary_model)
             if settings.summary_model
