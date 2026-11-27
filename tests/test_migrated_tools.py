@@ -3,6 +3,7 @@ import asyncio
 import pytest
 from PIL import Image
 
+from desk_agent.skills import Skills
 from desk_agent.tools.files import Workspace
 from desk_agent.tools.process import Processes
 
@@ -62,5 +63,28 @@ def test_background_handle_supports_stdin_logs_timeout_and_cleanup(tmp_path):
         finally:
             await processes.close()
         assert all(job.process.returncode is not None for job in processes.jobs.values())
+
+    asyncio.run(exercise())
+
+
+def test_device_skill_discovery_uses_local_precedence(tmp_path):
+    from desk_agent.contracts import ToolResult
+
+    class Device:
+        tools = {"list_skills": None, "read_skill": None}
+
+        async def call(self, name, args):
+            if name == "list_skills":
+                return ToolResult({"skills": [{"name": "local"}, {"name": "device"}]})
+            return ToolResult({"instructions": "provided by device"})
+
+    (tmp_path / "local.md").write_text("# local content")
+
+    async def exercise():
+        skills = Skills(tmp_path)
+        await skills.discover(Device())
+        assert skills.catalog().count("- local:") == 1
+        assert "local content" in (await skills.load("local"))["instructions"]
+        assert (await skills.load("device"))["instructions"] == "provided by device"
 
     asyncio.run(exercise())
