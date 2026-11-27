@@ -24,6 +24,23 @@ For plain conversation without tools, answer normally.
 MAX_REQUEST_CHARS = 8000
 
 
+class ObservationWindow:
+    """Evict a batch of old observations when the window reaches its high watermark."""
+
+    def __init__(self, keep: int, interval: int):
+        self.keep = keep
+        self.interval = interval
+        self.items: list[Observation] = []
+
+    def append(self, item: Observation) -> None:
+        self.items.append(item)
+        if len(self.items) >= self.keep + self.interval:
+            del self.items[:-self.keep]
+
+    def clear(self) -> None:
+        self.items.clear()
+
+
 class ContextLimit(Exception):
     pass
 
@@ -56,11 +73,17 @@ class Context:
             policy += f"\n\nPotentially relevant prior facts: {recall}"
         if notices:
             policy += "\n\nRuntime notices:\n" + "\n".join(notices)
+        latest = self.compaction.store.latest_request(session_id)
+        fixed_cost = estimate(policy) + estimate(schemas)
+        request_cost = estimate(latest[1]) if latest else 0
+        visual_budget = min(
+            self.compaction.estimated_budget * 0.6 - fixed_cost,
+            self.compaction.estimated_budget - fixed_cost - request_cost - 128,
+        )
         vision = []
         selected = list(observations or [])
         while selected and (
-            estimate(policy) + estimate(schemas) + 1800 * (len(selected) + bool(image))
-            > self.compaction.estimated_budget * 0.6
+            1800 * (len(selected) + bool(image)) > visual_budget
         ):
             selected.pop(0)
         if image:

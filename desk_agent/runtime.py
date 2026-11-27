@@ -10,7 +10,7 @@ from pathlib import Path
 
 import httpx
 
-from desk_agent.context import MAX_REQUEST_CHARS, Context, ContextLimit
+from desk_agent.context import MAX_REQUEST_CHARS, Context, ContextLimit, ObservationWindow
 from desk_agent.contracts import Emit, Message, Observation
 from desk_agent.desktop.controller import Desktop
 from desk_agent.events import RunTrace
@@ -167,7 +167,7 @@ class Runtime:
         correction = ""
         retries: set[str] = set()
         warnings: set[int] = set()
-        attachments: deque[Observation] = deque(maxlen=3)
+        attachments = ObservationWindow(keep=8, interval=2)
         fingerprints: dict[str, tuple[str, int]] = {}
         loop_notices: list[str] = []
         seen_ids = {
@@ -215,7 +215,7 @@ class Runtime:
             if finish_only:
                 emit("run.budget", {"remaining": 0, "stage": "finish_only"})
                 notices.append("Step budget ends now. Call finish_task with the actual progress.")
-            visuals = list(attachments)
+            visuals = list(attachments.items)
             if self.desktop:
                 visuals = self.desktop.recent_observations() + visuals
             messages = await self.context.assemble(

@@ -12,7 +12,7 @@ class Settings:
     workspace: Path
     key: str = field(repr=False)
     model: str = "deepseek-flash"
-    context_tokens: int = 12000
+    context_tokens: int = 150000
     max_steps: int = 100
     run_timeout: int = 7200
     desktop_script: Path | None = None
@@ -57,7 +57,7 @@ class Settings:
             workspace=(workspace or root / "workspace").resolve(),
             key=values.get("DEEPSEEK_API_KEY") or "",
             model=values.get("DEEPSEEK_MODEL") or "deepseek-flash",
-            context_tokens=integer("AGENT_CONTEXT_TOKENS", 12000, 4000, 100000),
+            context_tokens=integer("AGENT_CONTEXT_TOKENS", 150000, 4000, 150000),
             max_steps=integer("AGENT_MAX_STEPS", 100, 2, 100),
             run_timeout=integer("AGENT_RUN_TIMEOUT", 7200, 1, 86400),
             desktop_script=script,

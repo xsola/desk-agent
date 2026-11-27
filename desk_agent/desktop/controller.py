@@ -5,11 +5,11 @@ import json
 import os
 import subprocess
 import time
-from collections import deque
 from pathlib import Path
 
 from PIL import Image, ImageChops
 
+from desk_agent.context import ObservationWindow
 from desk_agent.contracts import Observation, ToolResult
 from desk_agent.tools.files import Workspace
 from desk_agent.tools.mcp import MCP
@@ -49,7 +49,7 @@ class Desktop:
         self.observed_at = 0.0
         self.refiner = refiner
         self.settle = settle
-        self.frames: deque[Observation] = deque(maxlen=3)
+        self.frames = ObservationWindow(keep=3, interval=8)
 
     def invalidate(self) -> None:
         self.image = None
@@ -62,7 +62,7 @@ class Desktop:
         self.last_action = ""
 
     def recent_observations(self) -> list[Observation]:
-        return list(self.frames)[:-1] if self.image else []
+        return self.frames.items[:-1] if self.image else []
 
     @property
     def caption(self) -> str:

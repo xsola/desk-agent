@@ -122,3 +122,15 @@ def test_process_times_out_and_secrets_are_excluded(tmp_path, monkeypatch):
     assert result["status"] == "timeout"
     assert "ready" in result["output"]
     assert result["seconds"] < 12
+
+
+def test_visual_history_evicts_in_batches():
+    from desk_agent.context import ObservationWindow
+    from desk_agent.contracts import Observation
+
+    window = ObservationWindow(keep=3, interval=8)
+    for i in range(10):
+        window.append(Observation(str(i), str(i)))
+    assert len(window.items) == 10
+    window.append(Observation("10", "10"))
+    assert [item.label for item in window.items] == ["8", "9", "10"]
