@@ -62,3 +62,31 @@ def test_unknown_action_requires_new_observation(tmp_path):
         assert mcp.actions == 1
 
     asyncio.run(exercise())
+
+
+def test_refinement_uses_latest_frame_and_maps_crop_coordinates(tmp_path):
+    class Refiner:
+        async def complete(self, messages, *, max_tokens):
+            image = messages[-1]["content"][1]["image_url"]["url"]
+            with Image.open(io.BytesIO(base64.b64decode(image.split(",")[1]))) as crop:
+                assert crop.size == (30, 40)
+            return '{"x":172,"y":179}'
+
+    async def exercise():
+        desktop = Desktop(DesktopStub(), Workspace(tmp_path), refiner=Refiner())
+        await desktop.observe()
+        await desktop.observe()
+        assert "historical" in desktop.recent_observations()[0].label
+        assert (await desktop.refine("1", 20, 10, 30, 40, "button"))["error"] == "stale_frame"
+        assert await desktop.refine("2", 20, 10, 30, 40, "button") == {
+            "x": 25,
+            "y": 17,
+            "frame_id": "2",
+        }
+        desktop.reset_observation()
+        assert desktop.recent_observations() == []
+        assert (await desktop.refine("2", 20, 10, 30, 40, "button"))[
+            "error"
+        ] == "observation_required"
+
+    asyncio.run(exercise())
