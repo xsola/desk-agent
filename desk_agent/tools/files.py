@@ -1,7 +1,13 @@
+import base64
+import fnmatch
+import io
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from PIL import Image
+
+from desk_agent.contracts import ToolResult
 from desk_agent.tools.registry import Registry, object_schema, string
 
 MAX_READ_BYTES = 32000
@@ -57,18 +63,110 @@ class Workspace:
         }
 
     async def write(self, path: str, content: str) -> dict:
+        return self._replace(path, content.encode("utf-8"))
+
+    def _replace(self, path: str, payload: bytes) -> dict:
         target = self.path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = None
         try:
             with NamedTemporaryFile(dir=target.parent, delete=False) as out:
                 temporary = Path(out.name)
-                count = out.write(content.encode("utf-8"))
+                count = out.write(payload)
             os.replace(temporary, target)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
         return {"path": path, "bytes": count, "status": "written"}
+
+    async def edit(self, path: str, old: str, new: str) -> dict:
+        with self.path(path).open("rb") as source:
+            data = source.read(2_000_001)
+        if len(data) > 2_000_000 or b"\x00" in data:
+            return {"error": "unsupported_text_file"}
+        text = data.decode("utf8")
+        start = text.find(old)
+        if start < 0 or text.find(old, start + 1) >= 0:
+            return {"error": "expected_unique_match"}
+        return self._replace(path, (text[:start] + new + text[start + len(old) :]).encode("utf8"))
+
+    def _walk_files(self, path: str):
+        directory = self.path(path)
+        if not directory.is_dir():
+            raise ValueError("Provide a workspace directory.")
+        count = 0
+        for parent, directories, files in os.walk(directory):
+            directories[:] = sorted(
+                name
+                for name in directories
+                if not name.startswith(".")
+                and not Path(parent, name).is_symlink()
+                and not getattr(Path(parent, name), "is_junction", lambda: False)()
+            )
+            for name in [*directories, *sorted(files)]:
+                count += 1
+                if count > 2000:
+                    return
+                candidate = Path(parent, name)
+                relative = candidate.relative_to(self.root).as_posix()
+                try:
+                    target = self.path(relative)
+                except ValueError:
+                    if name in directories:
+                        directories.remove(name)
+                    continue
+                if name in files and target.is_file():
+                    yield relative, target
+
+    async def glob(self, pattern: str, path: str = ".") -> dict:
+        matches = []
+        for relative, _ in self._walk_files(path):
+            if fnmatch.fnmatchcase(relative, pattern):
+                matches.append(relative)
+                if len(matches) >= 100:
+                    break
+        return {"paths": matches, "match_limit": 100, "scan_limit": 2000}
+
+    async def search(self, query: str, path: str = ".", pattern: str = "*") -> dict:
+        hits = []
+        for relative, target in self._walk_files(path):
+            if not fnmatch.fnmatchcase(relative, pattern):
+                continue
+            try:
+                with target.open("rb") as source:
+                    data = source.read(MAX_READ_BYTES)
+                if b"\x00" in data:
+                    continue
+                lines = data.decode("utf8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line_number, line in enumerate(lines, 1):
+                position = line.casefold().find(query.casefold())
+                if position >= 0:
+                    hits.append(
+                        {
+                            "path": relative,
+                            "line": line_number,
+                            "text": line[max(0, position - 60) : position + 240],
+                        }
+                    )
+                    if len(hits) >= 30:
+                        return {"matches": hits, "match_limit": 30, "scan_limit": 2000}
+        return {"matches": hits, "match_limit": 30, "scan_limit": 2000}
+
+    async def read_image(self, path: str) -> ToolResult:
+        target = self.path(path)
+        if not target.is_file() or target.stat().st_size > 16_000_000:
+            return ToolResult({"error": "unsupported_image"})
+        with Image.open(target, formats=["PNG", "JPEG", "WEBP", "BMP"]) as image:
+            width, height = image.size
+            if width * height > 24_000_000:
+                return ToolResult({"error": "image_too_large"})
+            image.thumbnail((1600, 1200))
+            encoded = io.BytesIO()
+            image.convert("RGB").save(encoded, format="JPEG", quality=85)
+        url = "data:image/jpeg;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
+        return ToolResult({"path": path, "width": width, "height": height}, url)
 
     def register(self, registry: Registry) -> None:
         path = {"path": string(300)}
@@ -85,4 +183,33 @@ class Workspace:
                 {**path, "content": {"type": "string", "maxLength": 40000}}, "path", "content"
             ),
             self.write,
+        )
+        registry.add(
+            "edit_file",
+            "Replace a unique literal match in a UTF-8 file.",
+            object_schema(
+                {**path, "old": string(8000), "new": {"type": "string", "maxLength": 8000}},
+                "path",
+                "old",
+                "new",
+            ),
+            self.edit,
+        )
+        registry.add(
+            "glob_files",
+            "Match workspace-relative file paths with wildcards.",
+            object_schema({**path, "pattern": string(300)}, "pattern"),
+            self.glob,
+        )
+        registry.add(
+            "search_files",
+            "Find literal text in workspace files.",
+            object_schema({**path, "query": string(500), "pattern": string(300)}, "query"),
+            self.search,
+        )
+        registry.add(
+            "read_image",
+            "Read a workspace image as a visual attachment.",
+            object_schema(path, "path"),
+            self.read_image,
         )
