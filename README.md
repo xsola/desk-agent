@@ -2,7 +2,7 @@
 
 Desk Agent 是一个小型 Python Agent Runtime。它用 DeepSeek 在同一个执行循环里读写工作区、运行 Python 脚本，并通过 MCP 操作 Windows 桌面。终端显示工具调用、结果摘要和任务状态。退出后可以恢复以前的多轮会话。
 
-这个项目参考了混合工具 Agent 的设计思路，独立实现了会话、上下文、执行循环和设备适配。浏览器与 Web 搜索留作后续扩展。
+这个项目参考了混合工具 Agent 的设计思路，独立实现了会话、上下文、执行循环和设备适配。
 
 ## 快速开始
 
@@ -26,7 +26,25 @@ python run_agent.py --prompt "列一下工作区里有哪些文件"
 
 直接启动会创建新会话。首条指令先成为临时标题，模型在后台尝试生成短标题。交互时可以用 `/title` 查看标题、用 `/exit` 退出。运行中按 Ctrl+C 可以取消当前任务，回到输入提示符。在输入提示符按 Ctrl+C 或发送 EOF 会退出。
 
-`resume` 显示已有会话并接受会话 ID，回车选最近一条。恢复会读取原来的工作区、对话和滚动摘要。上一次运行如果中断，尚无响应的工具调用会被标记为结果未知。接下来的桌面操作会重新取图。新会话默认共用项目下的 `workspace/`，可以用 `--workspace <path>` 指定独立目录。
+`resume` 显示已有会话并接受会话 ID，回车选最近一条。恢复会读取原来的工作区、对话和滚动摘要。上一次运行如果中断，已派发的待响应调用会标记为结果未知，尚未派发的调用会标记为未执行。接下来的桌面操作会重新取图。新会话默认共用项目下的 `workspace/`，可以用 `--workspace <path>` 指定独立目录。
+
+## 运行中补充指令与接管
+
+在另一个终端用 `sessions` 查到正在运行的会话 ID，再发送控制指令。
+
+```sh
+python run_agent.py control SESSION_ID message "把输出改为 report.md"
+python run_agent.py control SESSION_ID pause
+python run_agent.py control SESSION_ID resume
+```
+
+控制指令在模型和工具之间的检查点生效。看到终端显示 `paused` 后可手动操作桌面，运行中已经派发的调用会先返回。恢复后需要重新取得桌面截图。后台 Python 进程在暂停期间继续运行，可在后续轮次用 `process_list` 查看。后台句柄在当前 CLI 进程内可跨轮次使用，退出 CLI 时会清理。
+
+## 接入浏览器
+
+安装 `python -m pip install -e ".[browser]"`，为测试启动带独立用户目录的 Chromium 或 Chrome，并启用本机 CDP，例如传入 `--remote-debugging-port=9222 --user-data-dir=<临时目录>`。在 `.env` 中设置 `BROWSER_CDP_URL=http://127.0.0.1:9222`，再运行 `python run_agent.py --browser`。浏览器工具可与 `--desktop` 一起启用。
+
+浏览器交互会返回新的页面文本和元素引用。复杂页面可用 `browser_snapshot` 的元素偏移和 `browser_read` 的文本偏移分页查看。浏览器截图和工作区图片作为视觉附件进入模型上下文。
 
 ## 用 Notepad 跑一次混合任务
 
@@ -79,15 +97,15 @@ flowchart TD
 
 | 从哪读 | 实现 |
 |---|---|
-| [运行循环](desk_agent/runtime.py) 与 [规划](desk_agent/planning.py) | 模型流式决策，工具串行执行，更新计划和完成证据。任务有步数和时间预算，最后一轮只允许汇报结果。 |
-| [上下文](desk_agent/context.py) 与 [压缩](desk_agent/compaction.py) | 先裁剪过长工具结果，仍超预算时将旧消息整理为滚动摘要。工具调用和应答按组保留，原始消息留在 SQLite。当前用户指令保留原文。 |
+| [运行循环](desk_agent/runtime.py) 与 [规划](desk_agent/planning.py) | 工具串行执行，运行中可插话或接管。预算预警后进入收尾，漏调完成工具、空响应和截断可有限重试。 |
+| [上下文](desk_agent/context.py) 与 [压缩](desk_agent/compaction.py) | 优先缩减旧工具结果，之后按组增量摘要，保护当前指令和最近工具交互。原始消息留在 SQLite，预算用模型使用量校准。 |
 | [会话](desk_agent/sessions/store.py) 与 [标题](desk_agent/sessions/titles.py) | 保存持久会话、运行及工具消息。恢复未完成运行时保留未知结果，一次只允许一个进程操作同一会话。 |
-| [记忆](desk_agent/memory.py) 与 [Skill](desk_agent/skills.py) | 用户显式要求记住的事实可跨会话检索。检索使用英文词和汉字二元组。Skill 先公开目录，再按需加载本地 Markdown。 |
-| [工具注册表](desk_agent/tools/registry.py)、[进程](desk_agent/tools/process.py) 和 [MCP](desk_agent/tools/mcp.py) | 原生工具和设备工具共享参数校验。进程有超时和有界输出预览。MCP 客户端发现并调用桌面服务。 |
-| [桌面控制](desk_agent/desktop/controller.py) | 纯聊天和文件任务通常不取图。桌面动作需要新鲜截图，执行后补拍。连续同动作且画面不变时暂停该动作，要求切换路径。 |
+| [记忆](desk_agent/memory.py) 与 [Skill](desk_agent/skills.py) | 显式记忆可自动召回，压缩成功的历史任务可用 `search_history` 查询。两者按英文词和中文二元组匹配。Skill 从本地 Markdown 加载，设备端提供 `list_skills` 和 `read_skill` 时也可按需读取。 |
+| [文件](desk_agent/tools/files.py)、[进程](desk_agent/tools/process.py) 和 [浏览器](desk_agent/tools/browser.py) | 文件支持精确编辑、搜索、路径匹配和图片读取。后台 Python 脚本支持查询、日志、输入和停止。CDP 浏览器工具按连接启用。 |
+| [桌面控制](desk_agent/desktop/controller.py) | 桌面动作依赖最新截图，执行后补拍。近期截图供比较，可对最新截图的局部区域做坐标精修。连续相同动作且画面不变时拦截重复动作。 |
 | [DeepSeek 适配](desk_agent/models/deepseek.py) 与 [事件](desk_agent/events.py) | 组装流式函数参数，解析用量。保存工具耗时、运行终态、压缩前后估算量等运行信息，截图只在当前运行的内存中维护。 |
 
-可在 `.env` 中设置 `AGENT_CONTEXT_TOKENS`（默认 12000）和 `AGENT_MAX_STEPS`（默认 24）。上下文预算使用本地估算。每轮记录的实际 token 用量来自模型响应，汇总不计辅助标题和摘要调用。
+可在 `.env` 中设置 `AGENT_CONTEXT_TOKENS`（默认 12000）、`AGENT_MAX_STEPS`（默认 24）、`AGENT_SUMMARY_MODEL`（默认沿用主模型）和 `AGENT_SUMMARY_TOKENS`（默认 900）。每轮记录的实际 token 用量来自模型响应，汇总不计辅助标题、摘要和坐标精修调用。
 
 ## 验证与评测
 
@@ -97,7 +115,7 @@ python -m ruff check .
 python evals/report.py
 ```
 
-自动化测试使用脚本化模型或模拟传输，检查文件和真实 Python 子进程、多轮恢复、标题、压缩、跨会话记忆、工具流式解析和桌面故障处理。使用实际 DeepSeek 和 Windows 桌面时，再按 [评测场景](evals/scenarios.md) 检查产物与轨迹。
+自动化测试使用脚本化模型或模拟传输，检查文件和真实 Python 子进程、多轮恢复、标题、压缩、跨会话记忆、插话与接管、工具流式解析和桌面故障处理。安装浏览器依赖后，可将 `DESK_AGENT_TEST_CHROMIUM` 设为 Chromium 可执行文件路径，运行本机 CDP 集成测试。使用实际 DeepSeek 和 Windows 桌面时，再按 [评测场景](evals/scenarios.md) 检查产物与轨迹。
 
 运行轨迹位于 `.agent-data/traces/`。评测脚本接受目录或单个 JSONL 文件，汇总终态、耗时、步数、工具数、token 和压缩次数。模型报告 `completed` 后仍应按场景核验文件内容或截图，才能计入评测成功。
 
